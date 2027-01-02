@@ -1961,9 +1961,11 @@ func (h *InitializationHandler) fillSecretsFromStoredModel(
 		req.Spec = stored.Parameters.Spec
 	}
 	// Only hydrate write-only stored secrets when the test request still targets
-	// the stored model's destination origin/provider. Changing baseUrl or
-	// provider must never carry stored APIKey / AppSecret / secret ExtraConfig
-	// to a different host.
+	// the stored model's destination origin (or same provider when both baseUrls
+	// are empty). Matches modelDestinationChanged in PUT /models/{id}: changing
+	// baseUrl origin or switching implicit provider drops stored APIKey/AppSecret,
+	// while keeping the same explicit origin preserves the CredentialResource
+	// rotate-then-test flow across provider edits.
 	reqProvider := strings.TrimSpace(req.Provider)
 	storedProvider := strings.TrimSpace(stored.Parameters.Provider)
 	providerChanged := reqProvider != "" && storedProvider != "" && !strings.EqualFold(reqProvider, storedProvider)
@@ -1973,10 +1975,10 @@ func (h *InitializationHandler) fillSecretsFromStoredModel(
 		req.BaseURL = stored.Parameters.BaseURL
 	}
 	requestTargetsDestination := strings.TrimSpace(req.BaseURL) != "" || reqProvider != ""
-	sameDestination := !providerChanged && (!requestTargetsDestination || utils.SameDestination(
+	sameDestination := !requestTargetsDestination || utils.SameDestination(
 		stored.Parameters.BaseURL, stored.Parameters.Provider,
 		req.BaseURL, req.Provider,
-	))
+	)
 	if sameDestination {
 		if req.APIKey == "" {
 			req.APIKey = stored.Parameters.APIKey

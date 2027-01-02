@@ -289,17 +289,14 @@ func (s *sessionService) selectChatModelID(
 	}
 
 	permissions := kbReadPermissions(ctx, s.kbShareService)
-	var firstKB *types.KnowledgeBase
+	var accessibleKBs []*types.KnowledgeBase
+	hasOwnKB := false
+	var sharedOwnerTenant uint64
+	multipleSharedOwners := false
 	for _, kbID := range knowledgeBaseIDs {
 		kb, err := s.knowledgeBaseService.GetKnowledgeBaseByID(ctx, kbID)
 		if err != nil || kb == nil {
 			logger.Warnf(ctx, "Failed to get knowledge base %s for chat model: %v", kbID, err)
-			continue
-		}
-		// Never adopt another workspace's chat model from a shared KB: doing so
-		// would route this workspace's private KB context and user queries to an
-		// external workspace's model endpoint.
-		if tenantID != 0 && kb.TenantID != tenantID {
 			continue
 		}
 		allowed, err := permissions.Check(kb.ID, kb.TenantID, types.OrgRoleViewer)
@@ -307,6 +304,34 @@ func (s *sessionService) selectChatModelID(
 			logger.Warnf(ctx, "Cannot use chat model from inaccessible knowledge base %s", kb.ID)
 			continue
 		}
+		accessibleKBs = append(accessibleKBs, kb)
+		if tenantID == 0 || kb.TenantID == tenantID {
+			hasOwnKB = true
+		} else if sharedOwnerTenant == 0 {
+			sharedOwnerTenant = kb.TenantID
+		} else if sharedOwnerTenant != kb.TenantID {
+			multipleSharedOwners = true
+		}
+	}
+
+	// Never route the caller's own private KBs (or another workspace's shared
+	// KBs) through a foreign workspace's chat model endpoint. Allow using a
+	// shared KB owner's chat model only when every accessible KB in the request
+	// belongs to that single shared owner.
+	var candidateKBs []*types.KnowledgeBase
+	switch {
+	case hasOwnKB:
+		for _, kb := range accessibleKBs {
+			if tenantID == 0 || kb.TenantID == tenantID {
+				candidateKBs = append(candidateKBs, kb)
+			}
+		}
+	case !multipleSharedOwners:
+		candidateKBs = accessibleKBs
+	}
+
+	var firstKB *types.KnowledgeBase
+	for _, kb := range candidateKBs {
 		if firstKB == nil {
 			firstKB = kb
 		}

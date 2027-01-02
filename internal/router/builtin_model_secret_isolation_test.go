@@ -395,8 +395,18 @@ func TestModelTestEndpointsPreserveAuthorizedFlows(t *testing.T) {
 		Type: types.ModelTypeKnowledgeQA, Source: types.ModelSourceRemote,
 		IsBuiltin: false, Status: types.ModelStatusActive,
 		Parameters: types.ModelParameters{
-			BaseURL:  "https://old-endpoint.example/v1",
+			BaseURL:  upstream.URL + "/v1",
 			APIKey:   "sk-tenant-42-secret",
+			Provider: "openai",
+		},
+	}
+	tenantChatOtherOrigin := &types.Model{
+		ID: "tenant-42-chat-other-origin", TenantID: 42, Name: "gpt-4o-mini",
+		Type: types.ModelTypeKnowledgeQA, Source: types.ModelSourceRemote,
+		IsBuiltin: false, Status: types.ModelStatusActive,
+		Parameters: types.ModelParameters{
+			BaseURL:  "https://old-endpoint.example/v1",
+			APIKey:   "sk-tenant-42-origin-bound",
 			Provider: "openai",
 		},
 	}
@@ -410,7 +420,7 @@ func TestModelTestEndpointsPreserveAuthorizedFlows(t *testing.T) {
 			Provider: "openai",
 		},
 	}
-	for _, m := range []*types.Model{builtinChat, tenantChat, otherTenantChat} {
+	for _, m := range []*types.Model{builtinChat, tenantChat, tenantChatOtherOrigin, otherTenantChat} {
 		h.seedModel(t, m)
 	}
 
@@ -431,7 +441,7 @@ func TestModelTestEndpointsPreserveAuthorizedFlows(t *testing.T) {
 		assert.Equal(t, "Bearer sk-platform-allowed", headers[len(headers)-1])
 	})
 
-	t.Run("tenant admin can test own tenant model including edited baseUrl", func(t *testing.T) {
+	t.Run("tenant admin can test own tenant model including same-origin edited path", func(t *testing.T) {
 		tenantAdmin := builtinModelTestIdentity{
 			tenantID: 42, role: types.TenantRoleAdmin, systemAdmin: false,
 		}
@@ -439,13 +449,29 @@ func TestModelTestEndpointsPreserveAuthorizedFlows(t *testing.T) {
 		rec := h.doJSON(t, tenantAdmin, http.MethodPost, "/api/v1/initialization/remote/check", map[string]any{
 			"modelId":   tenantChat.ID,
 			"modelName": "gpt-4o-mini",
-			"baseUrl":   upstream.URL + "/v1",
+			"baseUrl":   upstream.URL + "/v2",
 			"provider":  "openai",
 		})
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
 		assert.Equal(t, before+1, hits.Load())
 		headers := capturedAuth()
 		assert.Equal(t, "Bearer sk-tenant-42-secret", headers[len(headers)-1])
+	})
+
+	t.Run("tenant admin redirecting own tenant model to a new origin does not leak stored secret", func(t *testing.T) {
+		tenantAdmin := builtinModelTestIdentity{
+			tenantID: 42, role: types.TenantRoleAdmin, systemAdmin: false,
+		}
+		rec := h.doJSON(t, tenantAdmin, http.MethodPost, "/api/v1/initialization/remote/check", map[string]any{
+			"modelId":   tenantChatOtherOrigin.ID,
+			"modelName": "gpt-4o-mini",
+			"baseUrl":   upstream.URL + "/v1",
+			"provider":  "openai",
+		})
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		for _, auth := range capturedAuth() {
+			assert.NotContains(t, auth, "sk-tenant-42-origin-bound")
+		}
 	})
 
 	t.Run("tenant admin cannot read another tenant's non-builtin model secret", func(t *testing.T) {

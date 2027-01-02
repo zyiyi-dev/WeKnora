@@ -200,12 +200,35 @@ func TestSharedKBMissingModelReturnsPipelineError(t *testing.T) {
 }
 
 func TestSharedKBRemoteModelPriority(t *testing.T) {
-	ctx, svc, models := sharedChatFixture()
-	kbs := svc.knowledgeBaseService.(*sharedChatKBs)
-	kbs.kbs["local"] = &types.KnowledgeBase{ID: "local", TenantID: 2, SummaryModelID: "caller-model"}
-	models.modelsByID["caller-model"].Source = types.ModelSourceLocal
-	id, tenant, err := svc.resolveChatModelID(ctx, &types.QARequest{}, []string{"local", "shared"}, nil)
-	require.NoError(t, err)
-	require.Equal(t, "owner-model", id)
-	require.Equal(t, uint64(1), tenant)
+	t.Run("same owner shared KBs prefer remote over local", func(t *testing.T) {
+		ctx, svc, models := sharedChatFixture()
+		kbs := svc.knowledgeBaseService.(*sharedChatKBs)
+		sharedLocal := &types.KnowledgeBase{ID: "shared-local", TenantID: 1, SummaryModelID: "owner-local"}
+		kbs.kbs["shared-local"] = sharedLocal
+		models.modelsByID["owner-local"] = &types.Model{
+			ID: "owner-local", TenantID: 1, Type: types.ModelTypeKnowledgeQA, Source: types.ModelSourceLocal,
+		}
+		ctx = (&access.KBAccess{
+			KnowledgeBase:     sharedLocal,
+			Caller:            types.CallerFromContext(ctx),
+			EffectiveTenantID: 1,
+			Permission:        types.OrgRoleViewer,
+		}).WithGrant(ctx)
+
+		id, tenant, err := svc.resolveChatModelID(ctx, &types.QARequest{}, []string{"shared-local", "shared"}, nil)
+		require.NoError(t, err)
+		require.Equal(t, "owner-model", id)
+		require.Equal(t, uint64(1), tenant)
+	})
+
+	t.Run("own workspace KB is not hijacked by foreign shared KB remote model", func(t *testing.T) {
+		ctx, svc, models := sharedChatFixture()
+		kbs := svc.knowledgeBaseService.(*sharedChatKBs)
+		kbs.kbs["local"] = &types.KnowledgeBase{ID: "local", TenantID: 2, SummaryModelID: "caller-model"}
+		models.modelsByID["caller-model"].Source = types.ModelSourceLocal
+		id, tenant, err := svc.resolveChatModelID(ctx, &types.QARequest{}, []string{"local", "shared"}, nil)
+		require.NoError(t, err)
+		require.Equal(t, "caller-model", id)
+		require.Equal(t, uint64(2), tenant)
+	})
 }
