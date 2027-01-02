@@ -212,7 +212,7 @@ func newTableSummaryOutputFixture(t *testing.T, results ...tableSummaryChatResul
 	svc := &DataTableSummaryService{
 		knowledgeService: f.svc, knowledgeBaseService: f.kbs, chunkService: f.chunks,
 		modelService: tableSummaryModelService{model: model}, tenantService: tableSummaryTenantService{},
-		fileService: filesvc.NewLocalFileService(dir, ""),
+		fileService:    filesvc.NewLocalFileService(dir, ""),
 		retrieveEngine: tableSummaryRegistry{index: index},
 	}
 	payload, err := json.Marshal(DataTableSummaryPayload{TenantID: 7, KnowledgeID: "doc"})

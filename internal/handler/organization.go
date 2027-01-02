@@ -2062,7 +2062,7 @@ func (h *OrganizationHandler) InviteMember(c *gin.Context) {
 	// Admin/Owner authority over the target workspace; otherwise the target
 	// must join explicitly via invite code.
 	if targetTenantID != tenantID && !h.canDirectlyEnrollTenant(ctx, userID, targetTenantID) {
-		c.Error(apperrors.NewForbiddenError(
+		_ = c.Error(apperrors.NewForbiddenError(
 			"Direct enrollment requires admin access to the target workspace; share an invite code instead",
 		))
 		return

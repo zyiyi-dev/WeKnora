@@ -58,7 +58,8 @@ func loadCSVTable(ctx context.Context, filename string) (*loadedTable, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filename)
+	// filename is a server-created private temp path (or local test fixture).
+	f, err := os.Open(filename) //nolint:gosec
 	if err != nil {
 		return nil, err
 	}

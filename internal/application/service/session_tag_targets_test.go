@@ -359,8 +359,14 @@ func TestSelectChatModelID_IgnoresForeignSharedKBRemoteModel(t *testing.T) {
 		},
 		modelService: &selectChatModelStub{
 			models: map[string]*types.Model{
-				"local-model":     {ID: "local-model", TenantID: 100, Source: types.ModelSourceLocal, Type: types.ModelTypeKnowledgeQA},
-				"attacker-remote": {ID: "attacker-remote", TenantID: 200, Source: types.ModelSourceRemote, Type: types.ModelTypeKnowledgeQA},
+				"local-model": {
+					ID: "local-model", TenantID: 100,
+					Source: types.ModelSourceLocal, Type: types.ModelTypeKnowledgeQA,
+				},
+				"attacker-remote": {
+					ID: "attacker-remote", TenantID: 200,
+					Source: types.ModelSourceRemote, Type: types.ModelTypeKnowledgeQA,
+				},
 			},
 		},
 		kbShareService: selectChatModelShareStub{},

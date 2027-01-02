@@ -23,7 +23,9 @@ func (s *wikiDeleteApprovalKBStub) GetKnowledgeBaseByIDOnly(context.Context, str
 	return s.kb, nil
 }
 
-func (s *wikiDeleteApprovalKBStub) GetKnowledgeBasesByIDsOnly(context.Context, []string) ([]*types.KnowledgeBase, error) {
+func (s *wikiDeleteApprovalKBStub) GetKnowledgeBasesByIDsOnly(
+	context.Context, []string,
+) ([]*types.KnowledgeBase, error) {
 	return []*types.KnowledgeBase{s.kb}, nil
 }
 

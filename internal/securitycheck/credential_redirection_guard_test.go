@@ -101,7 +101,8 @@ func TestOriginBoundCredentialGuards(t *testing.T) {
 			Provider: "lkeap",
 			BaseURL:  "https://attacker.example/v1",
 		}
-		got := dto.PreserveStoredSecretExtras(stored, map[string]string{"non_secret": "keep"}, storedVendor, editedVendor)
+		incoming := map[string]string{"non_secret": "keep"}
+		got := dto.PreserveStoredSecretExtras(stored, incoming, storedVendor, editedVendor)
 		for k := range secretKeys {
 			if got[k] != "" {
 				t.Fatalf("secret extra_config key %q leaked across same-provider origin change", k)

@@ -73,7 +73,8 @@ func TestLoadFromCSVTextEncodings(t *testing.T) {
 				t.Fatalf("Query failed: res=%+v err=%v", res, err)
 			}
 			rows := res.Data["rows"].([]map[string]string)
-			if len(rows) != 1 || rows[0]["id"] != "001" || rows[0]["name"] != tt.wantName || rows[0]["note"] != tt.wantNote {
+			if len(rows) != 1 || rows[0]["id"] != "001" ||
+				rows[0]["name"] != tt.wantName || rows[0]["note"] != tt.wantNote {
 				t.Fatalf("cell data mismatch: rows=%+v", rows)
 			}
 			for _, column := range schema.Columns {

@@ -66,7 +66,10 @@ func TestDataAnalysisOverlappingRunsOfSameDocument(t *testing.T) {
 
 				first.Cleanup(ctx)
 				if len(first.loader.tables) != 0 || len(second.loader.tables) != 0 {
-					t.Fatalf("cleanup left tables behind: first=%d second=%d", len(first.loader.tables), len(second.loader.tables))
+					t.Fatalf(
+						"cleanup left tables behind: first=%d second=%d",
+						len(first.loader.tables), len(second.loader.tables),
+					)
 				}
 				checkQuery("new load after cleanup", second)
 			})
