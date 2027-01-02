@@ -7,6 +7,7 @@ import (
 
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 	"github.com/Tencent/WeKnora/internal/types"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
 // VendorRef identifies the vendor a set of model parameters belongs to.
@@ -112,9 +113,13 @@ func PreserveStoredSecretExtras(
 	stored, incoming map[string]string, storedVendor, edited VendorRef,
 ) map[string]string {
 	keys := SecretExtraConfigKeys(storedVendor.Provider, storedVendor.BaseURL)
-	// A request that names no vendor at all changed none: keep the old
-	// contract, which rerank rows rely on for their redacted secret.
-	switched := edited.names() && edited.vendorID() != storedVendor.vendorID()
+	// A request that names no vendor or endpoint at all changed none: keep the
+	// old contract, which rerank rows rely on for their redacted secret.
+	// When the caller names a provider or base URL, both vendor identity AND
+	// effective destination origin must match so changing base_url under the
+	// same provider cannot carry stored secret extra_config to another host.
+	switched := edited.names() && (edited.vendorID() != storedVendor.vendorID() ||
+		!secutils.SameDestination(storedVendor.BaseURL, storedVendor.Provider, edited.BaseURL, edited.Provider))
 	if incoming == nil {
 		if !switched || len(keys) == 0 || len(stored) == 0 {
 			return stored

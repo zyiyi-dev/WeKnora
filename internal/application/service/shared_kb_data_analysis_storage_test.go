@@ -2,7 +2,6 @@ package service_test
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/agent/tools"
@@ -11,7 +10,6 @@ import (
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -61,10 +59,6 @@ func TestDataAnalysisSharedKBUsesOwnerStorageBackend(t *testing.T) {
 	filePath, err := ownerFiles.SaveBytes(ctx, []byte("amount\n42\n"), 1, "data.csv", false)
 	require.NoError(t, err)
 
-	duckDB, err := sql.Open("duckdb", "")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = duckDB.Close() })
-
 	kb := &types.KnowledgeBase{ID: "shared-kb", TenantID: 1, StorageBackendID: &backend.ID}
 	knowledge := &types.Knowledge{
 		ID: "shared-document", KnowledgeBaseID: "shared-kb", TenantID: 1,
@@ -74,7 +68,7 @@ func TestDataAnalysisSharedKBUsesOwnerStorageBackend(t *testing.T) {
 	loader := tools.NewTableLoader(
 		&sharedKBDataAnalysisKBService{kb: kb},
 		tenantService,
-		filesvc.NewLocalFileService(t.TempDir(), ""), duckDB, "shared-session", resolver,
+		filesvc.NewLocalFileService(t.TempDir(), ""), "shared-session", resolver,
 	)
 
 	defer loader.Cleanup(ctx)

@@ -182,6 +182,9 @@ func (m *OAuthManager) StartAuthorization(
 	if err != nil {
 		return "", "", fmt.Errorf("failed to build authorization URL: %w", err)
 	}
+	if err := ValidateAuthorizationURL(authURL); err != nil {
+		return "", "", err
+	}
 
 	metadata, err := h.GetServerMetadata(ctx)
 	if err != nil {

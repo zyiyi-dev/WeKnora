@@ -81,9 +81,7 @@ func TestPrepareExcelForDuckDBLeavesXLSXAlone(t *testing.T) {
 }
 
 func TestLoadFromExcelReadsLegacyXLS(t *testing.T) {
-	db := newTestDuckDB(t)
 	tool := &TableLoader{
-		db:        db,
 		sessionID: "test-legacy-xls",
 	}
 	ctx := context.Background()

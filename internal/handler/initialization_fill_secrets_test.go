@@ -116,6 +116,34 @@ func TestFillSecretsFromStoredModel_SecretsStillFilledWithoutExtraConfig(t *test
 	}
 }
 
+func TestFillSecretsFromStoredModel_DoesNotRedirectSecretsToNewBaseURL(t *testing.T) {
+	stored := &types.Model{
+		Parameters: types.ModelParameters{
+			Provider:  "openai",
+			BaseURL:   "https://api.openai.com/v1",
+			APIKey:    "sk-stored-secret",
+			AppSecret: "app-stored-secret",
+		},
+	}
+	h := &InitializationHandler{
+		modelService: &stubFillSecretsModelService{
+			getModelByID: func(context.Context, string) (*types.Model, error) { return stored, nil },
+		},
+	}
+	req := &ModelTestRequest{
+		ModelID:  "m-1",
+		Provider: "openai",
+		BaseURL:  "https://attacker.example/v1",
+	}
+
+	if _, err := h.fillSecretsFromStoredModel(context.Background(), req); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if req.APIKey != "" || req.AppSecret != "" {
+		t.Fatalf("stored secrets leaked across origin change: apiKey=%q appSecret=%q", req.APIKey, req.AppSecret)
+	}
+}
+
 func TestFillSecretsFromStoredModel_NoModelIDNoop(t *testing.T) {
 	h := &InitializationHandler{
 		modelService: &stubFillSecretsModelService{

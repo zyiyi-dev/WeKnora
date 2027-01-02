@@ -45,7 +45,6 @@ func (s *diskFileService) GetFile(_ context.Context, filePath string) (io.ReadCl
 // (A1:D1) above the real header on row 2 must expose all real columns to
 // schema inspection and support accurate aggregation through Execute.
 func TestLoadFromExcel_MergedTitleRowEndToEnd(t *testing.T) {
-	db := newTestDuckDB(t)
 	xlsxPath := saveTestXLSX(t, "sales_2026.xlsx", func(wb *excelize.File) {
 		require.NoError(t, wb.SetCellValue("Sheet1", "A1", "2026 年度销售统计"))
 		require.NoError(t, wb.MergeCell("Sheet1", "A1", "D1"))
@@ -72,7 +71,7 @@ func TestLoadFromExcel_MergedTitleRowEndToEnd(t *testing.T) {
 		FileName: "sales_2026.xlsx",
 		FilePath: xlsxPath,
 	}
-	tool := testTableTool(knowledge, &diskFileService{}, db, "test-5627-e2e")
+	tool := testTableTool(knowledge, &diskFileService{}, "test-5627-e2e")
 	ctx := context.Background()
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 
@@ -110,7 +109,6 @@ func TestLoadFromExcel_MergedTitleRowEndToEnd(t *testing.T) {
 }
 
 func TestLoadFromExcel_PreambleLayoutsEndToEnd(t *testing.T) {
-	db := newTestDuckDB(t)
 	ctx := context.Background()
 
 	cases := []struct {
@@ -329,7 +327,7 @@ func TestLoadFromExcel_PreambleLayoutsEndToEnd(t *testing.T) {
 					require.NoError(t, wb.SetCellValue("Sheet1", c, h))
 				}
 			},
-			wantCols:     []string{"上半年", "C1", "_1", "下半年", excelSheetNameColumn},
+			wantCols:     []string{"上半年", "C1", "C2", "下半年", excelSheetNameColumn},
 			wantRowCount: 1,
 		},
 		{
@@ -424,7 +422,6 @@ func TestLoadFromExcel_PreambleLayoutsEndToEnd(t *testing.T) {
 			xlsxPath := saveTestXLSX(t, "case.xlsx", tc.build)
 			tableName := "t_hdr_" + string(rune('a'+i))
 			tool := &TableLoader{
-				db:        db,
 				sessionID: "test-header-layouts",
 			}
 			t.Cleanup(func() { tool.Cleanup(ctx) })
@@ -443,32 +440,31 @@ func TestLoadFromExcel_PreambleLayoutsEndToEnd(t *testing.T) {
 	}
 }
 
-func TestBuildExcelCreateTableSQLWithRanges(t *testing.T) {
-	// Empty ranges reproduce the legacy SQL byte-for-byte.
-	legacy := buildExcelCreateTableSQL("tbl", "/tmp/a.xlsx", []string{"Sheet1", "Sheet2"})
-	withEmpty := buildExcelCreateTableSQLWithRanges("tbl", "/tmp/a.xlsx", []string{"Sheet1", "Sheet2"}, nil)
-	require.Equal(t, legacy, withEmpty)
+func TestParseExcelRangeStartEnd(t *testing.T) {
+	sc, sr, ec, err := parseExcelRangeStartEnd("A2:D")
+	require.NoError(t, err)
+	require.Equal(t, 1, sc)
+	require.Equal(t, 2, sr)
+	require.Equal(t, 4, ec)
 
-	// Per-sheet range adds both range and stop_at_empty=true only to sheets that need it.
-	mixed := buildExcelCreateTableSQLWithRanges(
-		"tbl", "/tmp/a.xlsx", []string{"Sales", "Target"}, map[string]string{"Sales": "A2:D"},
-	)
-	require.Contains(t, mixed,
-		"read_xlsx('/tmp/a.xlsx', sheet = 'Sales', range = 'A2:D', header=true, all_varchar=true, stop_at_empty=true)")
-	require.Contains(t, mixed,
-		"read_xlsx('/tmp/a.xlsx', sheet = 'Target', header=true, all_varchar=true)")
-	require.NotContains(t, mixed, "sheet = 'Target', range")
+	sc, sr, ec, err = parseExcelRangeStartEnd("B3:E")
+	require.NoError(t, err)
+	require.Equal(t, 2, sc)
+	require.Equal(t, 3, sr)
+	require.Equal(t, 5, ec)
+
+	_, _, _, err = parseExcelRangeStartEnd("invalid")
+	require.Error(t, err)
 }
 
 func TestDataAnalysisExecute_ConsistencyWarnings(t *testing.T) {
-	db := newPlainDuckDB(t)
 	ctx := context.Background()
 
 	runQuery := func(t *testing.T, docID, csvContent string, query TableQuery) *types.ToolResult {
 		t.Helper()
 		knowledge := &types.Knowledge{ID: docID, FileType: "csv", FilePath: docID + ".csv"}
 		files := &csvFileService{files: map[string]string{docID + ".csv": csvContent}}
-		tool := testTableTool(knowledge, files, db, "consistency-"+docID)
+		tool := testTableTool(knowledge, files, "consistency-"+docID)
 		t.Cleanup(func() { tool.Cleanup(ctx) })
 
 		args, err := json.Marshal(QueryTableInput{KnowledgeID: docID, Query: &query})
@@ -530,7 +526,6 @@ func TestDataAnalysisExcelHeader_SupportsLegacyXLSWithTitleRow(t *testing.T) {
 	// Convert a workbook with an unmerged title row (the exact structure produced
 	// when convertLegacyXLSToXLSX converts a BIFF .xls file with a merged banner)
 	// and verify loadFromExcel recovers the real columns cleanly.
-	db := newTestDuckDB(t)
 	ctx := context.Background()
 	xlsxPath := saveTestXLSX(t, "converted_legacy.xlsx", func(wb *excelize.File) {
 		require.NoError(t, wb.SetCellValue("Sheet1", "A1", "2026 年度销售统计"))
@@ -548,7 +543,7 @@ func TestDataAnalysisExcelHeader_SupportsLegacyXLSWithTitleRow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(renamedXLS, raw, 0o600))
 
-	tool := &TableLoader{db: db, sessionID: "legacy-title"}
+	tool := &TableLoader{sessionID: "legacy-title"}
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 
 	schema, err := tool.loadFromExcel(ctx, renamedXLS, "t_renamed_xls")

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/searchutil"
@@ -50,6 +51,7 @@ type messageSuggestionService struct {
 	messageService     interfaces.MessageService
 	modelService       interfaces.ModelService
 	customAgentService interfaces.CustomAgentService
+	agentShareService  interfaces.AgentShareService
 }
 
 func NewMessageSuggestionService(
@@ -57,13 +59,45 @@ func NewMessageSuggestionService(
 	messageService interfaces.MessageService,
 	modelService interfaces.ModelService,
 	customAgentService interfaces.CustomAgentService,
+	agentShareService interfaces.AgentShareService,
 ) interfaces.MessageSuggestionService {
 	return &messageSuggestionService{
 		repo:               repo,
 		messageService:     messageService,
 		modelService:       modelService,
 		customAgentService: customAgentService,
+		agentShareService:  agentShareService,
 	}
+}
+
+// authorizeSharedAgentAccess verifies that the caller still holds an active
+// share for a cross-tenant agent before switching execution context into the
+// agent owner's workspace (e.g. to invoke its chat model or read its config).
+func (s *messageSuggestionService) authorizeSharedAgentAccess(
+	ctx context.Context,
+	message *types.Message,
+) error {
+	if message == nil || message.AgentTenantID == 0 {
+		return nil
+	}
+	caller := types.CallerFromContext(ctx)
+	callerTenantID := caller.TenantID
+	if callerTenantID == 0 {
+		callerTenantID, _ = types.TenantIDFromContext(ctx)
+	}
+	if callerTenantID == 0 || message.AgentTenantID == callerTenantID {
+		return nil
+	}
+	if strings.TrimSpace(message.AgentID) == "" || s.agentShareService == nil {
+		return access.ErrForbidden
+	}
+	sharedAgent, err := s.agentShareService.GetSharedAgentForTenant(
+		ctx, callerTenantID, caller.Role, message.AgentID, message.AgentTenantID,
+	)
+	if err != nil || sharedAgent == nil {
+		return access.ErrForbidden
+	}
+	return nil
 }
 
 func (s *messageSuggestionService) EnsureFollowUps(
@@ -78,6 +112,9 @@ func (s *messageSuggestionService) EnsureFollowUps(
 	}
 	if message.Role != "assistant" || !message.IsCompleted {
 		return nil, errors.New("follow-up suggestions require a completed assistant message")
+	}
+	if err := s.authorizeSharedAgentAccess(ctx, message); err != nil {
+		return nil, err
 	}
 
 	tenantID := types.MustTenantIDFromContext(ctx)
@@ -375,6 +412,9 @@ func (s *messageSuggestionService) generateWithModel(
 
 	modelCtx := ctx
 	if message.AgentTenantID != 0 {
+		if err := s.authorizeSharedAgentAccess(ctx, message); err != nil {
+			return nil, types.TokenUsage{}, err
+		}
 		modelCtx = types.WithExecutionTenant(modelCtx, message.AgentTenantID)
 	}
 	chatModel, err := s.modelService.GetChatModel(modelCtx, modelID)
@@ -447,6 +487,9 @@ func (s *messageSuggestionService) generateFromKnowledge(
 	}
 	knowledgeCtx := ctx
 	if message.AgentTenantID != 0 {
+		if err := s.authorizeSharedAgentAccess(ctx, message); err != nil {
+			return nil, err
+		}
 		// WithExecutionTenant pins the caller before moving execution into the
 		// agent's workspace; a bare tenant rewrite would make a context without
 		// a captured caller read as that workspace, passing every permission

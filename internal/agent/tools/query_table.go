@@ -150,44 +150,36 @@ var ErrTableRowTooLarge = errors.New("row is too large; select fewer fields or u
 func (t *TableLoader) Query(ctx context.Context, schema *TableSchema, q TableQuery) (*types.ToolResult, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if schema == nil || !t.loadedTables[schema.TableName] {
+	if schema == nil || t.tables == nil || t.tables[schema.TableName] == nil {
 		return tableQueryError(errors.New("table is not loaded in this session"))
 	}
+	tbl := t.tables[schema.TableName]
 	plan, err := compileTableQuery(schema, q)
 	if err != nil {
 		return tableQueryError(err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, tableQueryTimeout)
 	defer cancel()
-	rows, err := t.db.QueryContext(ctx, plan.statement, plan.args...)
+	rows, err := plan.execute(ctx, tbl)
 	if err != nil {
 		return tableExecutionError(ctx, err)
 	}
-	defer func() { _ = rows.Close() }()
 
 	var output strings.Builder
 	records := make([]map[string]string, 0, plan.limit)
-	pointers := make([]any, len(plan.labels))
-	values := make([]any, len(plan.labels))
-	for i := range values {
-		pointers[i] = &values[i]
-	}
 	// Leave room for the cursor so registry truncation cannot split a row or
 	// hide the fact that this is a partial result.
 	const footerSize = 64
 	remaining := OutputBudget(ctx)
 	truncated := false
-	for rows.Next() {
+	for _, values := range rows {
 		if len(records) == plan.limit {
 			truncated = true
 			break
 		}
-		if err := rows.Scan(pointers...); err != nil {
-			return tableExecutionError(ctx, err)
-		}
 		record := make(map[string]string, len(values))
 		for i, value := range values {
-			record[plan.labels[i]] = fmt.Sprint(value)
+			record[plan.labels[i]] = value.display()
 		}
 		encoded, err := json.Marshal(record)
 		if err != nil {
@@ -205,9 +197,6 @@ func (t *TableLoader) Query(ctx context.Context, schema *TableSchema, q TableQue
 		output.Write(encoded)
 		output.WriteByte('\n')
 		records = append(records, record)
-	}
-	if err := rows.Err(); err != nil {
-		return tableExecutionError(ctx, err)
 	}
 	data := map[string]any{
 		"rows": records, "row_count": len(records), "truncated": truncated,

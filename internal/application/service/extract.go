@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -473,7 +472,6 @@ type DataTableSummaryService struct {
 	tenantService        interfaces.TenantService
 	retrieveEngine       interfaces.RetrieveEngineRegistry
 	ownership            retriever.TenantStoreOwnership
-	sqlDB                *sql.DB
 	storageResolver      interfaces.StorageBackendResolver
 }
 
@@ -487,7 +485,6 @@ func NewDataTableSummaryService(
 	tenantService interfaces.TenantService,
 	retrieveEngine interfaces.RetrieveEngineRegistry,
 	ownership retriever.TenantStoreOwnership,
-	sqlDB *sql.DB,
 	storageResolver interfaces.StorageBackendResolver,
 ) interfaces.TaskHandler {
 	return &DataTableSummaryService{
@@ -499,7 +496,6 @@ func NewDataTableSummaryService(
 		tenantService:        tenantService,
 		retrieveEngine:       retrieveEngine,
 		ownership:            ownership,
-		sqlDB:                sqlDB,
 		storageResolver:      storageResolver,
 	}
 }
@@ -695,18 +691,17 @@ func (s *DataTableSummaryService) resolveFileServiceForKnowledge(ctx context.Con
 // processTableData 处理表格数据：加载 -> 分析 -> 生成摘要 -> 创建chunks
 // 思路：将数据处理的核心流程集中在一起，保持逻辑连贯性
 func (s *DataTableSummaryService) processTableData(ctx context.Context, resources *extractionResources) ([]*types.Chunk, error) {
-	// 创建DuckDB会话并加载数据
 	sessionID := fmt.Sprintf("table_summary_%s", resources.knowledge.ID)
 	fileSvc := s.resolveFileServiceForKnowledge(ctx, resources)
 	loader := tools.NewTableLoader(
-		s.knowledgeBaseService, s.tenantService, fileSvc, s.sqlDB, sessionID, s.storageResolver,
+		s.knowledgeBaseService, s.tenantService, fileSvc, sessionID, s.storageResolver,
 	)
 	defer loader.Cleanup(ctx)
 
 	// 根据文件类型加载数据
 	tableSchema, err := loader.LoadFromKnowledge(ctx, resources.knowledge)
 	if err != nil {
-		logger.Errorf(ctx, "failed to load data into DuckDB: %v", err)
+		logger.Errorf(ctx, "failed to load table data: %v", err)
 		return nil, err
 	}
 

@@ -51,14 +51,25 @@ func (r *knowledgeBaseRepository) GetKnowledgeBaseByIDAndTenant(ctx context.Cont
 	return &kb, nil
 }
 
-// GetKnowledgeBaseByIDs gets knowledge bases by multiple ids
+// GetKnowledgeBaseByIDs gets knowledge bases by multiple ids in bounded batches
+// so callers cannot trip PostgreSQL's 65,535 bind-parameter limit or SQLite's
+// variable cap.
 func (r *knowledgeBaseRepository) GetKnowledgeBaseByIDs(ctx context.Context, ids []string) ([]*types.KnowledgeBase, error) {
 	if len(ids) == 0 {
 		return []*types.KnowledgeBase{}, nil
 	}
-	var kbs []*types.KnowledgeBase
-	if err := r.db.WithContext(ctx).Where("id IN ?", ids).Find(&kbs).Error; err != nil {
-		return nil, err
+	const batchSize = 1000
+	kbs := make([]*types.KnowledgeBase, 0, len(ids))
+	for start := 0; start < len(ids); start += batchSize {
+		end := start + batchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var batch []*types.KnowledgeBase
+		if err := r.db.WithContext(ctx).Where("id IN ?", ids[start:end]).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		kbs = append(kbs, batch...)
 	}
 	return kbs, nil
 }

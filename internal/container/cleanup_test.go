@@ -91,7 +91,6 @@ func TestInfrastructureCleanupHooksCloseRealResourcesInLIFOOrder(t *testing.T) {
 	registerDocReaderCleanup(nil, cleaner)
 	registerNeo4jCleanup(nil, cleaner)
 	registerStreamManagerCleanup(nil, cleaner)
-	registerDuckDBCleanup(nil, cleaner)
 	registerTaskEnqueuerCleanup(nil, cleaner)
 
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "cleanup.db")), &gorm.Config{})

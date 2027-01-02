@@ -2,13 +2,11 @@ package chatpipeline
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,9 +58,6 @@ func TestQuickAnswerDataAnalysisUsesWorkspaceStorage(t *testing.T) {
 	resolver := &analysisStorageResolver{
 		service: filesvc.NewBackendScopedFileService(backendID, workspaceFiles),
 	}
-	db, err := sql.Open("duckdb", "")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
 	model := &scriptedChat{replies: []string{
 		`{"needs_analysis":true,"query":{"aggregates":[{"fn":"count","as":"total"}]}}`,
 	}}
@@ -70,7 +65,7 @@ func TestQuickAnswerDataAnalysisUsesWorkspaceStorage(t *testing.T) {
 		NewEventManager(), &stubModelService{model: model},
 		&analysisStorageKBService{kb: &types.KnowledgeBase{ID: "kb", TenantID: 7}},
 		&analysisStorageKnowledgeService{knowledge: knowledge},
-		filesvc.NewLocalFileService(t.TempDir(), ""), nil, nil, db, resolver,
+		filesvc.NewLocalFileService(t.TempDir(), ""), nil, nil, resolver,
 	)
 	ctx = context.WithValue(ctx, types.TenantInfoContextKey, &types.Tenant{
 		ID: 7, DefaultStorageBackendID: &backendID,

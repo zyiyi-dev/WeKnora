@@ -296,6 +296,12 @@ func (s *sessionService) selectChatModelID(
 			logger.Warnf(ctx, "Failed to get knowledge base %s for chat model: %v", kbID, err)
 			continue
 		}
+		// Never adopt another workspace's chat model from a shared KB: doing so
+		// would route this workspace's private KB context and user queries to an
+		// external workspace's model endpoint.
+		if tenantID != 0 && kb.TenantID != tenantID {
+			continue
+		}
 		allowed, err := permissions.Check(kb.ID, kb.TenantID, types.OrgRoleViewer)
 		if err != nil || !allowed {
 			logger.Warnf(ctx, "Cannot use chat model from inaccessible knowledge base %s", kb.ID)
@@ -450,7 +456,6 @@ func (s *sessionService) buildSearchTargets(
 	knowledgeIDs []string,
 	tagScopes []types.TagScope,
 ) (types.SearchTargets, error) {
-	caller := types.CallerFromContext(ctx)
 	var targets types.SearchTargets
 	tagIDsByKB := mergeTagScopesByKB(tagScopes)
 
@@ -467,12 +472,17 @@ func (s *sessionService) buildSearchTargets(
 		kbIDsToFetch = append(kbIDsToFetch, kbID)
 	}
 	kbIDsToFetch = uniqueNonEmptyStrings(kbIDsToFetch)
+	const maxSearchTargetKBIDs = 5000
+	if len(kbIDsToFetch) > maxSearchTargetKBIDs {
+		return nil, fmt.Errorf("too many knowledge bases requested (%d > %d)", len(kbIDsToFetch), maxSearchTargetKBIDs)
+	}
 
 	kbByID := make(map[string]*types.KnowledgeBase)
 	if len(kbIDsToFetch) > 0 {
 		kbs, kbFetchErr := s.knowledgeBaseService.GetKnowledgeBasesByIDsOnly(ctx, kbIDsToFetch)
 		if kbFetchErr != nil {
-			logger.Warnf(ctx, "Failed to fetch knowledge bases for search targets: %v", kbFetchErr)
+			logger.Errorf(ctx, "Failed to fetch knowledge bases for search targets: %v", kbFetchErr)
+			return nil, fmt.Errorf("resolve knowledge bases for search targets: %w", kbFetchErr)
 		}
 		for _, kb := range kbs {
 			if kb != nil {
@@ -485,15 +495,13 @@ func (s *sessionService) buildSearchTargets(
 			return kbTenantMap[kbID]
 		}
 		kb := kbByID[kbID]
-		if access.IsChatHistoryIndex(ctx, kb) {
+		// Fail closed: an unresolved or hidden KB must never default to the
+		// caller's tenant or skip permission checks.
+		if kb == nil || access.IsChatHistoryIndex(ctx, kb) {
 			return 0
 		}
-		kbTenantMap[kbID] = caller.TenantID
-		if kb != nil {
-			kbTenantMap[kbID] = 0
-			if allowed, err := permissions.Check(kbID, kb.TenantID, types.OrgRoleViewer); err == nil && allowed {
-				kbTenantMap[kbID] = kb.TenantID
-			}
+		if allowed, err := permissions.Check(kbID, kb.TenantID, types.OrgRoleViewer); err == nil && allowed {
+			kbTenantMap[kbID] = kb.TenantID
 		}
 		return kbTenantMap[kbID]
 	}

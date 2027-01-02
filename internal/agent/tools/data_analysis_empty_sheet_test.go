@@ -26,7 +26,7 @@ func TestLoadFromExcelSkipsStyleOnlySheet(t *testing.T) {
 	require.NoError(t, wb.SetSheetDimension("Empty", "A1:B2"))
 	require.NoError(t, wb.Save())
 	require.NoError(t, wb.Close())
-	tool := &TableLoader{db: newTestDuckDB(t), sessionID: "empty-sheet"}
+	tool := &TableLoader{sessionID: "empty-sheet"}
 	schema, err := tool.loadFromExcel(context.Background(), file, "data")
 	require.NoError(t, err)
 	require.EqualValues(t, 1, schema.RowCount)
@@ -50,7 +50,7 @@ func TestLoadFromExcelPreservesHeaderOnlyAndFormulaSheets(t *testing.T) {
 	require.NoError(t, wb.SetCellFormula("Formula", "A2", "1+1"))
 	require.NoError(t, wb.Save())
 	require.NoError(t, wb.Close())
-	tool := &TableLoader{db: newTestDuckDB(t), sessionID: "content"}
+	tool := &TableLoader{sessionID: "content"}
 	schema, err := tool.loadFromExcel(context.Background(), file, "content")
 	require.NoError(t, err)
 	names := make([]string, 0, len(schema.Columns))
@@ -70,7 +70,7 @@ func TestLoadFromExcelRejectsAllStyleOnlySheets(t *testing.T) {
 	require.NoError(t, wb.SetCellStyle("Sheet1", "A1", "B2", style))
 	require.NoError(t, wb.SaveAs(file))
 	require.NoError(t, wb.Close())
-	tool := &TableLoader{db: newTestDuckDB(t), sessionID: "all-empty"}
+	tool := &TableLoader{sessionID: "all-empty"}
 	_, err = tool.loadFromExcel(context.Background(), file, "empty")
 	require.ErrorContains(t, err, "no non-empty worksheets")
 }

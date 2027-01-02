@@ -16,10 +16,8 @@ func TestDataAnalysisOverlappingRunsOfSameDocument(t *testing.T) {
 		for _, sessionIDs := range [][2]string{{"session-a", "session-b"}, {"same-session", "same-session"}} {
 			t.Run(format+"/"+strings.Join(sessionIDs[:], "/"), func(t *testing.T) {
 				ctx := context.Background()
-				db := newPlainDuckDB(t)
 				content := "id,amount\n1,10\n2,20\n"
 				if format == "xlsx" {
-					db = newTestDuckDB(t)
 					path := filepath.Join(t.TempDir(), "shared.xlsx")
 					writeWorkbook(t, path, map[string][][]any{
 						"Sales": {{"id", "amount"}, {1, 10}, {2, 20}},
@@ -33,8 +31,8 @@ func TestDataAnalysisOverlappingRunsOfSameDocument(t *testing.T) {
 				knowledge := &types.Knowledge{ID: "shared-doc", FileType: format, FilePath: "shared." + format}
 
 				files := &csvFileService{files: map[string]string{knowledge.FilePath: content}}
-				first := testTableTool(knowledge, files, db, sessionIDs[0])
-				second := testTableTool(knowledge, files, db, sessionIDs[1])
+				first := testTableTool(knowledge, files, sessionIDs[0])
+				second := testTableTool(knowledge, files, sessionIDs[1])
 				t.Cleanup(func() {
 					first.Cleanup(ctx)
 					second.Cleanup(ctx)
@@ -67,12 +65,8 @@ func TestDataAnalysisOverlappingRunsOfSameDocument(t *testing.T) {
 				checkQuery("first run reuses its loaded table", first)
 
 				first.Cleanup(ctx)
-				var tables int
-				if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM duckdb_tables()").Scan(&tables); err != nil {
-					t.Fatal(err)
-				}
-				if tables != 0 {
-					t.Fatalf("cleanup left %d tables, want none", tables)
+				if len(first.loader.tables) != 0 || len(second.loader.tables) != 0 {
+					t.Fatalf("cleanup left tables behind: first=%d second=%d", len(first.loader.tables), len(second.loader.tables))
 				}
 				checkQuery("new load after cleanup", second)
 			})

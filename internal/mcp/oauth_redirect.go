@@ -35,6 +35,25 @@ func validateRedirectURI(raw, base string) (string, error) {
 	return raw, nil
 }
 
+// ValidateAuthorizationURL ensures the browser-facing OAuth authorization URL
+// uses an HTTP(S) scheme with a concrete host, blocking javascript:, data:,
+// vbscript: and other script-executing schemes from malicious MCP servers.
+func ValidateAuthorizationURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed != raw || strings.ContainsAny(trimmed, "\\\r\n\t") {
+		return errors.New("OAuth authorization URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("OAuth authorization URL is invalid")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "https" && scheme != "http") || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return errors.New("OAuth authorization URL must use an http or https URL")
+	}
+	return nil
+}
+
 // PairOrigin is the only allowed origin for submitting a browser pairing code.
 func PairOrigin() string {
 	base := externalBaseURL()

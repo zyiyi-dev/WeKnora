@@ -2,7 +2,6 @@ package chatpipeline
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -156,14 +155,6 @@ func TestRunDataAnalysisRejectsUnparseablePlan(t *testing.T) {
 
 func TestPluginDataAnalysis_MergedTitleExcelEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	db, err := sql.Open("duckdb", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	for _, ext := range []string{"spatial", "excel"} {
-		if _, err := db.ExecContext(ctx, "INSTALL "+ext+"; LOAD "+ext+";"); err != nil {
-			t.Skipf("cannot install/load duckdb %s extension: %v", ext, err)
-		}
-	}
 
 	dir := t.TempDir()
 	xlsxPath := filepath.Join(dir, "sales.xlsx")
@@ -201,7 +192,7 @@ func TestPluginDataAnalysis_MergedTitleExcelEndToEnd(t *testing.T) {
 		NewEventManager(), &stubModelService{model: model},
 		&analysisStorageKBService{kb: &types.KnowledgeBase{ID: "kb", TenantID: 7}},
 		&analysisStorageKnowledgeService{knowledge: knowledge},
-		filesvc.NewLocalFileService(dir, ""), nil, nil, db, nil,
+		filesvc.NewLocalFileService(dir, ""), nil, nil, nil,
 	)
 
 	turn := &types.ChatManage{}
@@ -232,9 +223,6 @@ func TestPluginDataAnalysis_MergedTitleExcelEndToEnd(t *testing.T) {
 
 func TestPluginDataAnalysis_SurfacesFailureNoticeToAnswerPrompt(t *testing.T) {
 	ctx := context.Background()
-	db, err := sql.Open("duckdb", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
 
 	dir := t.TempDir()
 	localFiles := filesvc.NewLocalFileService(dir, "")
@@ -255,7 +243,7 @@ func TestPluginDataAnalysis_SurfacesFailureNoticeToAnswerPrompt(t *testing.T) {
 			NewEventManager(), &stubModelService{model: model},
 			&analysisStorageKBService{kb: &types.KnowledgeBase{ID: "kb", TenantID: 7}},
 			&analysisStorageKnowledgeService{knowledge: knowledge},
-			localFiles, nil, nil, db, nil,
+			localFiles, nil, nil, nil,
 		)
 		turn := &types.ChatManage{}
 		turn.SessionID = "fail-notice"
@@ -297,7 +285,7 @@ func TestPluginDataAnalysis_SurfacesFailureNoticeToAnswerPrompt(t *testing.T) {
 			NewEventManager(), &stubModelService{model: model},
 			&analysisStorageKBService{kb: &types.KnowledgeBase{ID: "kb", TenantID: 7}},
 			&analysisStorageKnowledgeService{knowledge: knowledge},
-			localFiles, nil, nil, db, nil,
+			localFiles, nil, nil, nil,
 		)
 		turn := &types.ChatManage{}
 		turn.SessionID = "fail-empty-merge"
@@ -322,7 +310,7 @@ func TestPluginDataAnalysis_SurfacesFailureNoticeToAnswerPrompt(t *testing.T) {
 			NewEventManager(), &stubModelService{model: model},
 			&analysisStorageKBService{kb: &types.KnowledgeBase{ID: "kb", TenantID: 7}},
 			&analysisStorageKnowledgeService{knowledge: knowledge},
-			localFiles, nil, nil, db, nil,
+			localFiles, nil, nil, nil,
 		)
 		turn := &types.ChatManage{}
 		turn.SessionID = "not-needed"

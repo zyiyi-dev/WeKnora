@@ -1466,11 +1466,12 @@ async function createScopedAPIKey() {
       // Capabilities only matter below full access; full access already covers them all.
       capabilities: apiKeyFullAccessEnabled.value ? [] : selectedCapabilities(),
     })
-    if (!resp.success || !resp.data?.api_key) {
+    const createdToken = resp.data?.token || resp.data?.api_key
+    if (!resp.success || !createdToken) {
       throw new Error(resp.message || t('integrations.api.createApiKeyFailed'))
     }
     apiKeyDialogVisible.value = false
-    apiKey.value = resp.data.api_key
+    apiKey.value = createdToken
     MessagePlugin.success(t('integrations.api.apiKeyCreated'))
     await loadAPIKeys()
   } catch (err: any) {

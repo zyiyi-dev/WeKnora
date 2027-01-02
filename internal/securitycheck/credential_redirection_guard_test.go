@@ -3,6 +3,7 @@ package securitycheck
 import (
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/datasource/connector/confluence"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/notion"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/rss"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
@@ -83,6 +84,31 @@ func TestOriginBoundCredentialGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("model_secret_extras_dropped_on_same_provider_origin_change", func(t *testing.T) {
+		storedVendor := dto.VendorRef{
+			Provider: "lkeap",
+			BaseURL:  "https://lkeap.tencentcloudapi.com",
+		}
+		secretKeys := dto.SecretExtraConfigKeys(storedVendor.Provider, storedVendor.BaseURL)
+		if len(secretKeys) == 0 {
+			t.Fatal("expected lkeap vendor to declare secret extra_config keys")
+		}
+		stored := map[string]string{"non_secret": "keep"}
+		for k := range secretKeys {
+			stored[k] = "top-secret-extra"
+		}
+		editedVendor := dto.VendorRef{
+			Provider: "lkeap",
+			BaseURL:  "https://attacker.example/v1",
+		}
+		got := dto.PreserveStoredSecretExtras(stored, map[string]string{"non_secret": "keep"}, storedVendor, editedVendor)
+		for k := range secretKeys {
+			if got[k] != "" {
+				t.Fatalf("secret extra_config key %q leaked across same-provider origin change", k)
+			}
+		}
+	})
+
 	t.Run("rss_origin_change_forbids_header_reuse", func(t *testing.T) {
 		stored := &types.DataSourceConfig{
 			Settings: map[string]any{
@@ -122,6 +148,25 @@ func TestOriginBoundCredentialGuards(t *testing.T) {
 		}
 		if notion.CanReuseCredentials(stored, changedOrigin) {
 			t.Fatal("expected cross-origin Notion update to forbid reusing credentials")
+		}
+	})
+
+	t.Run("confluence_origin_change_forbids_credential_reuse", func(t *testing.T) {
+		stored := &types.DataSourceConfig{
+			Settings:    map[string]any{"base_url": "https://wiki.trusted.example"},
+			Credentials: map[string]any{"api_token": "secret-pat"},
+		}
+		sameOrigin := &types.DataSourceConfig{
+			Settings: map[string]any{"base_url": "https://wiki.trusted.example/wiki"},
+		}
+		changedOrigin := &types.DataSourceConfig{
+			Settings: map[string]any{"base_url": "https://attacker.example"},
+		}
+		if !confluence.CanReuseCredentials(stored, sameOrigin) {
+			t.Fatal("expected same-origin Confluence update to allow reusing credentials")
+		}
+		if confluence.CanReuseCredentials(stored, changedOrigin) {
+			t.Fatal("expected cross-origin Confluence update to forbid reusing credentials")
 		}
 	})
 

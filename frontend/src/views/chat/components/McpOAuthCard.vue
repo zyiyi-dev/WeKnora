@@ -225,7 +225,20 @@ const authorize = async () => {
       authorizing.value = false
       return
     }
-    const popup = window.open(authorization.authorizationUrl, 'mcp_oauth', 'width=600,height=720')
+    let parsedAuthUrl: URL
+    try {
+      parsedAuthUrl = new URL(authorization.authorizationUrl)
+    } catch {
+      MessagePlugin.error(t('agentStream.mcpOAuth.startFailed'))
+      authorizing.value = false
+      return
+    }
+    if (parsedAuthUrl.protocol !== 'https:' && parsedAuthUrl.protocol !== 'http:') {
+      MessagePlugin.error(t('agentStream.mcpOAuth.startFailed'))
+      authorizing.value = false
+      return
+    }
+    const popup = window.open(parsedAuthUrl.toString(), 'mcp_oauth', 'width=600,height=720')
     poll = window.setInterval(async () => {
       const closed = !popup || popup.closed
       let ok = false

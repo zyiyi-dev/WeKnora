@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -15,7 +14,6 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/embedding"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
-	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/hibiken/asynq"
 	"github.com/stretchr/testify/require"
 	"github.com/xuri/excelize/v2"
@@ -209,15 +207,12 @@ func newTableSummaryOutputFixture(t *testing.T, results ...tableSummaryChatResul
 	require.NoError(t, f.db.Model(&types.Knowledge{}).Where("id = ?", "doc").Updates(map[string]any{
 		"file_type": "csv", "file_path": path, "parse_status": types.ParseStatusCompleted,
 	}).Error)
-	db, err := sql.Open("duckdb", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	model := &tableSummaryChat{results: results}
 	index := &tableSummaryIndex{}
 	svc := &DataTableSummaryService{
 		knowledgeService: f.svc, knowledgeBaseService: f.kbs, chunkService: f.chunks,
 		modelService: tableSummaryModelService{model: model}, tenantService: tableSummaryTenantService{},
-		fileService: filesvc.NewLocalFileService(dir, ""), sqlDB: db,
+		fileService: filesvc.NewLocalFileService(dir, ""),
 		retrieveEngine: tableSummaryRegistry{index: index},
 	}
 	payload, err := json.Marshal(DataTableSummaryPayload{TenantID: 7, KnowledgeID: "doc"})
@@ -318,15 +313,6 @@ func TestDataTableSummaryHandleOversizedFirstRow(t *testing.T) {
 }
 
 func TestDataTableSummaryHandleMergedHeaderExcel(t *testing.T) {
-	db, err := sql.Open("duckdb", ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	for _, ext := range []string{"spatial", "excel"} {
-		if _, err := db.Exec("INSTALL " + ext + "; LOAD " + ext + ";"); err != nil {
-			t.Skipf("cannot install/load duckdb %s extension: %v", ext, err)
-		}
-	}
-
 	f := newDocumentWriteFixture(t)
 	dir := t.TempDir()
 	xlsxPath := filepath.Join(dir, "sales_merged.xlsx")
@@ -359,7 +345,7 @@ func TestDataTableSummaryHandleMergedHeaderExcel(t *testing.T) {
 	svc := &DataTableSummaryService{
 		knowledgeService: f.svc, knowledgeBaseService: f.kbs, chunkService: f.chunks,
 		modelService: tableSummaryModelService{model: model}, tenantService: tableSummaryTenantService{},
-		fileService: filesvc.NewLocalFileService(dir, ""), sqlDB: db,
+		fileService:    filesvc.NewLocalFileService(dir, ""),
 		retrieveEngine: tableSummaryRegistry{index: index},
 	}
 	payload, err := json.Marshal(DataTableSummaryPayload{TenantID: 7, KnowledgeID: "doc"})

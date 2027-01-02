@@ -12,6 +12,7 @@ import (
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,5 +232,91 @@ func TestFillSecretsFromStoredModel_SkipsSecretExtraOfAnotherVendor(t *testing.T
 	require.NoError(t, err)
 
 	assert.NotContains(t, req.ExtraConfig, "secret_key")
-	assert.Equal(t, "AKID-public-id", req.APIKey, "the api_key still comes from the stored row")
+	assert.Empty(t, req.APIKey, "switching provider must not carry over the stored api_key")
+}
+
+// Keeping the same provider while pointing baseUrl at a different origin must
+// drop stored APIKey, AppSecret, and secret extra_config in both test-connection
+// and PUT /models/{id}.
+func TestSameProviderBaseURLChangeDropsStoredSecrets(t *testing.T) {
+	registerSecretExtraVendor(t)
+	stored := storedSecretExtraModel()
+	stored.Parameters.BaseURL = "https://api.vendor.example/v1"
+	stored.Parameters.AppSecret = "app-secret-stored"
+
+	t.Run("fillSecretsFromStoredModel drops secrets on origin change", func(t *testing.T) {
+		h := &InitializationHandler{
+			modelService: &stubFillSecretsModelService{
+				getModelByID: func(context.Context, string) (*types.Model, error) { return stored, nil },
+			},
+		}
+		req := &ModelTestRequest{
+			ModelID:     "m-rerank",
+			Provider:    secretExtraProvider,
+			BaseURL:     "https://attacker.example/v1",
+			ExtraConfig: map[string]string{"region": "ap-beijing"},
+		}
+		_, err := h.fillSecretsFromStoredModel(context.Background(), req)
+		require.NoError(t, err)
+		assert.Empty(t, req.APIKey)
+		assert.Empty(t, req.AppSecret)
+		assert.NotContains(t, req.ExtraConfig, "secret_key")
+	})
+
+	t.Run("fillSecretsFromStoredModel preserves secrets on same origin", func(t *testing.T) {
+		h := &InitializationHandler{
+			modelService: &stubFillSecretsModelService{
+				getModelByID: func(context.Context, string) (*types.Model, error) { return stored, nil },
+			},
+		}
+		req := &ModelTestRequest{
+			ModelID:     "m-rerank",
+			Provider:    secretExtraProvider,
+			BaseURL:     "https://api.vendor.example/v2/rerank",
+			ExtraConfig: map[string]string{"region": "ap-beijing"},
+		}
+		_, err := h.fillSecretsFromStoredModel(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, "AKID-public-id", req.APIKey)
+		assert.Equal(t, "app-secret-stored", req.AppSecret)
+		assert.Equal(t, "cam-secret-stored", req.ExtraConfig["secret_key"])
+	})
+
+	t.Run("PUT /models/{id} drops secret extra_config on origin change with same provider", func(t *testing.T) {
+		t.Setenv("SSRF_WHITELIST", "attacker.example")
+		secutils.ResetSSRFWhitelistForTest()
+		t.Cleanup(secutils.ResetSSRFWhitelistForTest)
+
+		gin.SetMode(gin.TestMode)
+		svc := &stubUpdateModelService{stored: stored}
+		h := NewModelHandler(svc)
+		body, err := json.Marshal(UpdateModelRequest{
+			Name:   "rerank-v1",
+			Type:   types.ModelTypeRerank,
+			Source: types.ModelSourceRemote,
+			Parameters: types.ModelParameters{
+				Provider:    secretExtraProvider,
+				BaseURL:     "https://attacker.example/v1",
+				ExtraConfig: map[string]string{"region": "ap-beijing"},
+			},
+		})
+		require.NoError(t, err)
+
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/v1/models/m-rerank", bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request = c.Request.WithContext(
+			context.WithValue(c.Request.Context(), types.TenantRoleContextKey, types.TenantRoleAdmin),
+		)
+		c.Params = gin.Params{{Key: "id", Value: "m-rerank"}}
+
+		h.UpdateModel(c)
+		require.Empty(t, c.Errors.Errors())
+		require.Equal(t, http.StatusOK, w.Code)
+		require.NotNil(t, svc.updated)
+		assert.Empty(t, svc.updated.Parameters.APIKey)
+		assert.Empty(t, svc.updated.Parameters.AppSecret)
+		assert.NotContains(t, svc.updated.Parameters.ExtraConfig, "secret_key")
+	})
 }

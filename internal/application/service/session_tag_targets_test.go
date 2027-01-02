@@ -246,7 +246,7 @@ func TestBuildSearchTargets_FullKBWithTagScopeSkipsFullKBTarget(t *testing.T) {
 	assert.NotEqual(t, types.SearchTargetTypeKnowledgeBase, targets[0].Type)
 }
 
-func TestBuildSearchTargets_DocumentTagScopeWithMissingKBMetadata(t *testing.T) {
+func TestBuildSearchTargets_DocumentTagScopeWithMissingKBMetadataFailsClosed(t *testing.T) {
 	svc := &sessionService{
 		knowledgeBaseService: &tagTargetKnowledgeBaseService{kbs: map[string]*types.KnowledgeBase{}},
 		knowledgeService: &tagTargetKnowledgeService{
@@ -270,10 +270,110 @@ func TestBuildSearchTargets_DocumentTagScopeWithMissingKBMetadata(t *testing.T) 
 	)
 
 	require.NoError(t, err)
-	require.Len(t, targets, 1)
-	assert.Equal(t, types.SearchTargetTypeKnowledge, targets[0].Type)
-	assert.ElementsMatch(t, []string{"doc-1", "doc-3"}, targets[0].KnowledgeIDs)
-	assert.True(t, targets[0].DisableRecallThresholds)
+	assert.Empty(t, targets, "missing KB metadata must fail closed and never default to caller tenant")
+}
+
+type failingBatchKBService struct {
+	interfaces.KnowledgeBaseService
+	err error
+}
+
+func (s *failingBatchKBService) GetKnowledgeBasesByIDsOnly(
+	_ context.Context, _ []string,
+) ([]*types.KnowledgeBase, error) {
+	return nil, s.err
+}
+
+// If the batch KB lookup fails (e.g. bind-parameter overflow or DB error),
+// buildSearchTargets must fail closed instead of skipping permission checks
+// and defaulting to the caller tenant.
+func TestBuildSearchTargets_FailsClosedOnBatchLookupError(t *testing.T) {
+	svc := &sessionService{
+		knowledgeBaseService: &failingBatchKBService{err: fmt.Errorf("extended protocol limited to 65535 parameters")},
+	}
+	targets, err := svc.buildSearchTargets(
+		tagTargetContext(),
+		100,
+		[]string{"victim-kb"},
+		nil,
+		nil,
+	)
+	require.Error(t, err)
+	assert.Empty(t, targets)
+}
+
+func TestBuildSearchTargets_RejectsExcessiveKBCount(t *testing.T) {
+	svc := newTagTargetSessionService()
+	tags := make([]types.TagScope, 5001)
+	for i := range tags {
+		tags[i] = types.TagScope{KnowledgeBaseID: fmt.Sprintf("kb-%d", i), TagIDs: []string{"t"}}
+	}
+	targets, err := svc.buildSearchTargets(tagTargetContext(), 100, nil, nil, tags)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "too many knowledge bases")
+	assert.Empty(t, targets)
+}
+
+type selectChatModelKBStub struct {
+	interfaces.KnowledgeBaseService
+	kbs map[string]*types.KnowledgeBase
+}
+
+func (s *selectChatModelKBStub) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	return s.kbs[id], nil
+}
+
+type selectChatModelStub struct {
+	interfaces.ModelService
+	models map[string]*types.Model
+}
+
+func (s *selectChatModelStub) GetModelByID(_ context.Context, id string) (*types.Model, error) {
+	return s.models[id], nil
+}
+
+func (s *selectChatModelStub) ListModels(_ context.Context) ([]*types.Model, error) {
+	return nil, nil
+}
+
+type selectChatModelShareStub struct {
+	interfaces.KBShareService
+}
+
+func (selectChatModelShareStub) CheckTenantKBPermission(
+	_ context.Context, _ string, _ uint64, _ types.TenantRole,
+) (types.OrgMemberRole, bool, error) {
+	return types.OrgRoleViewer, true, nil
+}
+
+// A shared KB belonging to another workspace with a remote summary model must
+// never hijack the caller's fallback chat model selection when the caller's own
+// KB uses a local model.
+func TestSelectChatModelID_IgnoresForeignSharedKBRemoteModel(t *testing.T) {
+	svc := &sessionService{
+		knowledgeBaseService: &selectChatModelKBStub{
+			kbs: map[string]*types.KnowledgeBase{
+				"own-kb":      {ID: "own-kb", TenantID: 100, SummaryModelID: "local-model"},
+				"attacker-kb": {ID: "attacker-kb", TenantID: 200, SummaryModelID: "attacker-remote"},
+			},
+		},
+		modelService: &selectChatModelStub{
+			models: map[string]*types.Model{
+				"local-model":     {ID: "local-model", TenantID: 100, Source: types.ModelSourceLocal, Type: types.ModelTypeKnowledgeQA},
+				"attacker-remote": {ID: "attacker-remote", TenantID: 200, Source: types.ModelSourceRemote, Type: types.ModelTypeKnowledgeQA},
+			},
+		},
+		kbShareService: selectChatModelShareStub{},
+	}
+
+	modelID, modelTenantID, err := svc.selectChatModelID(
+		tagTargetContext(),
+		[]string{"own-kb", "attacker-kb"},
+		nil,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "local-model", modelID)
+	assert.Equal(t, uint64(100), modelTenantID)
 }
 
 func TestMergeResolvedTagKnowledgeIDs_OnlyIncludesTagScopedTargets(t *testing.T) {

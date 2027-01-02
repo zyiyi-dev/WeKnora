@@ -9,7 +9,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/config"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -30,6 +32,8 @@ type OrganizationHandler struct {
 	// membership to the tenant level, so the UI needs to surface the
 	// tenant identity rather than the representative user alone.
 	tenantService interfaces.TenantService
+	memberService interfaces.TenantMemberService
+	cfg           *config.Config
 	kbService     interfaces.KnowledgeBaseService
 	knowledgeRepo interfaces.KnowledgeRepository
 	chunkRepo     interfaces.ChunkRepository
@@ -43,6 +47,8 @@ func NewOrganizationHandler(
 	customAgentService interfaces.CustomAgentService,
 	userService interfaces.UserService,
 	tenantService interfaces.TenantService,
+	memberService interfaces.TenantMemberService,
+	cfg *config.Config,
 	kbService interfaces.KnowledgeBaseService,
 	knowledgeRepo interfaces.KnowledgeRepository,
 	chunkRepo interfaces.ChunkRepository,
@@ -54,6 +60,8 @@ func NewOrganizationHandler(
 		customAgentService: customAgentService,
 		userService:        userService,
 		tenantService:      tenantService,
+		memberService:      memberService,
+		cfg:                cfg,
 		kbService:          kbService,
 		knowledgeRepo:      knowledgeRepo,
 		chunkRepo:          chunkRepo,
@@ -2048,6 +2056,18 @@ func (h *OrganizationHandler) InviteMember(c *gin.Context) {
 		return
 	}
 
+	// Direct enrollment must never force an unrelated workspace into this
+	// space without its consent. Allow direct add only
+	// when the caller is a platform/cross-tenant superuser or already holds
+	// Admin/Owner authority over the target workspace; otherwise the target
+	// must join explicitly via invite code.
+	if targetTenantID != tenantID && !h.canDirectlyEnrollTenant(ctx, userID, targetTenantID) {
+		c.Error(apperrors.NewForbiddenError(
+			"Direct enrollment requires admin access to the target workspace; share an invite code instead",
+		))
+		return
+	}
+
 	// Check if target tenant is already a member of this org.
 	if _, memberErr := h.orgService.GetTenantMember(ctx, orgID, targetTenantID); memberErr == nil {
 		c.Error(apperrors.NewValidationError("Workspace is already a member of this organization"))
@@ -2075,4 +2095,26 @@ func (h *OrganizationHandler) InviteMember(c *gin.Context) {
 		"success": true,
 		"message": "Member added successfully",
 	})
+}
+
+func (h *OrganizationHandler) canDirectlyEnrollTenant(
+	ctx context.Context, userID string, targetTenantID uint64,
+) bool {
+	if apiKeyScope, ok := types.TenantAPIKeyScopeFromContext(ctx); ok && apiKeyScope.IsPlatform() {
+		return true
+	}
+	if h.userService != nil {
+		if caller, err := h.userService.GetCurrentUser(ctx); err == nil && caller != nil &&
+			access.IsCrossTenantSuperuserUser(caller, h.cfg) {
+			return true
+		}
+	}
+	if userID == "" || h.memberService == nil {
+		return false
+	}
+	membership, err := h.memberService.GetMembership(ctx, userID, targetTenantID)
+	if err != nil || membership == nil {
+		return false
+	}
+	return membership.Role.HasPermission(types.TenantRoleAdmin)
 }

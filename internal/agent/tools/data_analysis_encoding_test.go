@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -56,8 +55,8 @@ func TestLoadFromCSVTextEncodings(t *testing.T) {
 			if err := os.WriteFile(path, tt.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ctx := context.Background()
-			tool := &TableLoader{db: newPlainDuckDB(t), sessionID: "encoding-test"}
+			ctx := WithOutputBudget(context.Background(), maxTableOutputBytes)
+			tool := &TableLoader{sessionID: "encoding-test"}
 			t.Cleanup(func() { tool.Cleanup(ctx) })
 			schema, err := tool.loadFromCSV(ctx, path, "encoded")
 			if err != nil {
@@ -66,11 +65,16 @@ func TestLoadFromCSVTextEncodings(t *testing.T) {
 			if schema.RowCount != 2 {
 				t.Fatalf("row count=%d, want 2", schema.RowCount)
 			}
-			var id, name, note string
-			err = tool.db.QueryRowContext(ctx, `SELECT id,name,note FROM encoded WHERE id='001'`).
-				Scan(&id, &name, &note)
-			if err != nil || id != "001" || name != tt.wantName || note != tt.wantNote {
-				t.Fatalf("cell data mismatch: id=%q name=%q note length=%d err=%v", id, name, len(note), err)
+			res, err := tool.Query(ctx, schema, TableQuery{
+				Fields: []string{"id", "name", "note"},
+				Where:  []TableFilter{{Field: "id", Op: "eq", Value: new("001")}},
+			})
+			if err != nil || !res.Success {
+				t.Fatalf("Query failed: res=%+v err=%v", res, err)
+			}
+			rows := res.Data["rows"].([]map[string]string)
+			if len(rows) != 1 || rows[0]["id"] != "001" || rows[0]["name"] != tt.wantName || rows[0]["note"] != tt.wantNote {
+				t.Fatalf("cell data mismatch: rows=%+v", rows)
 			}
 			for _, column := range schema.Columns {
 				if column.Type != "VARCHAR" {
@@ -92,7 +96,7 @@ func TestDataAnalysisRegistryLoadsGBKKnowledge(t *testing.T) {
 	}
 	doc := &types.Knowledge{ID: "gbk-doc", FileType: "csv", FilePath: "source.csv"}
 	files := &csvFileService{files: map[string]string{doc.FilePath: string(data)}}
-	tool := testTableTool(doc, files, newPlainDuckDB(t), "gbk-registry-test")
+	tool := testTableTool(doc, files, "gbk-registry-test")
 	ctx := context.Background()
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 	registry := NewToolRegistry()
@@ -119,7 +123,7 @@ func TestDataAnalysisRegistryLoadsGBKKnowledge(t *testing.T) {
 	}
 }
 
-func TestCSVPreparationLifecycle(t *testing.T) {
+func TestCSVLoadingRespectsCancellationAndDoesNotLeakTempFiles(t *testing.T) {
 	data, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte("id,name\n001,苹果\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -131,55 +135,13 @@ func TestCSVPreparationLifecycle(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	converted, cleanup, err := prepareCSVForDuckDB(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanup()
-	if converted == path {
-		t.Fatal("legacy input must use a separate file")
-	}
-	info, err := os.Stat(converted)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		t.Fatalf("temporary CSV must be private: info=%v err=%v", info, err)
-	}
-	cleanup()
-	cleanup()
-	if _, err := os.Stat(converted); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("temporary CSV survived cleanup: %v", err)
-	}
-	// A rejected CREATE must release the converted copy too.
-	ctx := context.Background()
-	tool := &TableLoader{db: newPlainDuckDB(t), sessionID: "encoding-failure-test"}
-	t.Cleanup(func() { tool.Cleanup(ctx) })
-	if _, err := tool.db.ExecContext(ctx, "CREATE TABLE occupied (id VARCHAR)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tool.loadFromCSV(ctx, path, "occupied"); err == nil {
-		t.Fatal("CREATE unexpectedly replaced an existing table")
-	}
-	canceled, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := prepareCSVForDuckDB(canceled, path); !errors.Is(err, context.Canceled) {
+	if _, err := loadCSVTable(canceled, path); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation was lost: %v", err)
 	}
 	entries, err := os.ReadDir(outputDir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("temporary files leaked: entries=%v err=%v", entries, err)
-	}
-	// UTF-8 stays on its original path without creating a temporary copy.
-	if err := os.WriteFile(path, []byte("id,name\n001,苹果\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	same, cleanup, err := prepareCSVForDuckDB(ctx, path)
-	if err != nil || same != path {
-		t.Fatalf("UTF-8 path changed: %q err=%v", same, err)
-	}
-	cleanup()
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("UTF-8 cleanup removed the source: %v", err)
 	}
 }

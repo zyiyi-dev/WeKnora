@@ -9,6 +9,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/types"
+	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
 
 const (
@@ -36,6 +37,36 @@ func configValue(ds *types.DataSourceConfig, name string) string {
 		return strings.TrimSpace(v)
 	}
 	return ""
+}
+
+// CanReuseCredentials reports whether edited still targets the same Confluence
+// origin as stored, preventing write-only Confluence credentials from being
+// redirected to another host via config.settings.base_url.
+func CanReuseCredentials(stored, edited *types.DataSourceConfig) bool {
+	storedURL := configValue(stored, "base_url")
+	if !isValidConfluenceOriginURL(storedURL) {
+		return false
+	}
+	editedURL := configValue(edited, "base_url")
+	if editedURL == "" {
+		// When base_url lives inside stored.Credentials (not Settings), omitting
+		// Settings["base_url"] keeps the credential-owned origin intact.
+		if stored != nil && stored.Credentials != nil {
+			if credURL, ok := stored.Credentials["base_url"].(string); ok && strings.TrimSpace(credURL) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	if !isValidConfluenceOriginURL(editedURL) {
+		return false
+	}
+	return secutils.SameOrigin(storedURL, editedURL)
+}
+
+func isValidConfluenceOriginURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "http" || u.Scheme == "https")
 }
 
 func parseConfig(ds *types.DataSourceConfig) (config, error) {

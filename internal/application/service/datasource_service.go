@@ -16,6 +16,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/access"
 	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/confluence"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/notion"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/rss"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
@@ -239,6 +240,10 @@ func (s *DataSourceService) updateDataSource(
 				}
 			case ds.Type == types.ConnectorTypeNotion || existing.Type == types.ConnectorTypeNotion:
 				if existing.Type == ds.Type && notion.CanReuseCredentials(existingCfg, &merged) {
+					merged.Credentials = existingCfg.Credentials
+				}
+			case ds.Type == types.ConnectorTypeConfluence || existing.Type == types.ConnectorTypeConfluence:
+				if existing.Type == ds.Type && confluence.CanReuseCredentials(existingCfg, &merged) {
 					merged.Credentials = existingCfg.Credentials
 				}
 			case existingCfg != nil && existing.Type == ds.Type:

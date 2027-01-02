@@ -2,7 +2,6 @@ package chatpipeline
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -24,7 +23,6 @@ type PluginDataAnalysis struct {
 	fileService          interfaces.FileService
 	chunkRepo            interfaces.ChunkRepository
 	tenantService        interfaces.TenantService
-	db                   *sql.DB
 	storageResolver      interfaces.StorageBackendResolver
 }
 
@@ -36,7 +34,6 @@ func NewPluginDataAnalysis(
 	fileService interfaces.FileService,
 	chunkRepo interfaces.ChunkRepository,
 	tenantService interfaces.TenantService,
-	db *sql.DB,
 	storageResolver interfaces.StorageBackendResolver,
 ) *PluginDataAnalysis {
 	p := &PluginDataAnalysis{
@@ -46,7 +43,6 @@ func NewPluginDataAnalysis(
 		fileService:          fileService,
 		chunkRepo:            chunkRepo,
 		tenantService:        tenantService,
-		db:                   db,
 		storageResolver:      storageResolver,
 	}
 	eventManager.Register(p)
@@ -94,11 +90,11 @@ func (p *PluginDataAnalysis) OnEvent(
 
 	loader := tools.NewTableLoader(
 		p.knowledgeBaseService, p.tenantService,
-		p.fileService, p.db, chatManage.SessionID, p.storageResolver,
+		p.fileService, chatManage.SessionID, p.storageResolver,
 	)
 	defer loader.Cleanup(ctx)
 
-	// Load data into DuckDB
+	// Load tabular data into the in-memory table engine
 	schema, err := loader.LoadFromKnowledge(ctx, knowledge)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to get data schema: %v", err)

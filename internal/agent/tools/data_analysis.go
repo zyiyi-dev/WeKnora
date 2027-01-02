@@ -3,7 +3,6 @@ package tools
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -29,10 +27,9 @@ const excelSheetNameColumn = "__sheet_name"
 // legacyXLSMagic is the OLE2/CFB compound-document signature that binary BIFF
 // .xls workbooks start with ("D0 CF 11 E0 A1 B1 1A E1").
 //
-// DuckDB's excel extension only reads the ZIP-based OOXML container
-// (.xlsx/.xlsm). A genuine .xls is converted before read_xlsx; if that
-// conversion fails, the caller gets an actionable error instead of
-// "No xl/workbook.xml found in xlsx file".
+// The OOXML workbook reader only reads the ZIP-based container (.xlsx/.xlsm).
+// A genuine .xls is converted to a temporary .xlsx before reading; if that
+// conversion fails, the caller gets an actionable error.
 var legacyXLSMagic = []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 
 // hasLegacyXLSContainer reports whether path holds an OLE2 compound document,
@@ -40,8 +37,7 @@ var legacyXLSMagic = []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 //
 // The sniff is by content, not by extension: a .xls that is really a renamed
 // .xlsx is a ZIP archive and returns false, so it keeps loading through the
-// normal read_xlsx path. Unreadable or truncated files also return false and
-// are left to DuckDB to report.
+// normal OOXML reader. Unreadable or truncated files also return false.
 func hasLegacyXLSContainer(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -57,7 +53,7 @@ func hasLegacyXLSContainer(path string) bool {
 }
 
 // These two file-format errors can be shown to the model without exposing
-// a storage path, driver statement or row contents.
+// a storage path or row contents.
 var (
 	errUnsupportedTableFile = errors.New("unsupported file type: use a CSV, XLSX or XLS document")
 	errLegacyBinaryXLS      = errors.New(
@@ -65,24 +61,16 @@ var (
 	)
 )
 
-// sqlSingleQuoteEscape escapes single quotes in a string so it can be safely
-// embedded inside a single-quoted SQL literal.
-func sqlSingleQuoteEscape(s string) string {
-	return strings.ReplaceAll(s, "'", "''")
-}
-
-// TableLoader manages tables for a single run. Callers select and authorize
-// the document before loading it. The schema and query tools share a loader.
+// TableLoader manages in-memory tables for a single run. Callers select and
+// authorize the document before loading it. The schema and query tools share a loader.
 type TableLoader struct {
 	mu                   sync.RWMutex
 	knowledgeBaseService interfaces.KnowledgeBaseService
 	fileService          interfaces.FileService
 	tenantService        interfaces.TenantService
-	db                   *sql.DB
 	sessionID            string
 	tableNamespace       string
-	createdTables        []string        // Cleanup candidates, including failed CREATE attempts
-	loadedTables         map[string]bool // CREATE succeeded, even if a subsequent schema read failed
+	tables               map[string]*loadedTable
 	// localBaseDir is the LOCAL_STORAGE_BASE_DIR value captured at construction
 	// time so resolveFileServiceForKnowledge uses the same base path that was
 	// used when the local FileService was initialised by DI.  Re-reading the
@@ -93,12 +81,11 @@ type TableLoader struct {
 	storageResolver interfaces.StorageBackendResolver
 }
 
-// NewTableLoader creates a private namespace for one Agent, QA or ingestion run.
+// NewTableLoader creates a private in-memory table store for one Agent, QA or ingestion run.
 func NewTableLoader(
 	knowledgeBaseService interfaces.KnowledgeBaseService,
 	tenantService interfaces.TenantService,
 	fileService interfaces.FileService,
-	db *sql.DB,
 	sessionID string,
 	storageResolvers ...interfaces.StorageBackendResolver,
 ) *TableLoader {
@@ -106,9 +93,9 @@ func NewTableLoader(
 		knowledgeBaseService: knowledgeBaseService,
 		fileService:          fileService,
 		tenantService:        tenantService,
-		db:                   db,
 		sessionID:            sessionID,
 		tableNamespace:       strings.ReplaceAll(uuid.NewString(), "-", ""),
+		tables:               make(map[string]*loadedTable),
 		// Capture LOCAL_STORAGE_BASE_DIR once at construction time so that every
 		// call to resolveFileServiceForKnowledge uses the same base path.  The
 		// env var is guaranteed to be set (or empty == "/data/files" fallback)
@@ -121,50 +108,23 @@ func NewTableLoader(
 	return loader
 }
 
-// recordCreatedTable records a cleanup candidate, not proof that CREATE succeeded.
-func (t *TableLoader) recordCreatedTable(tableName string) {
-	for _, name := range t.createdTables {
-		if name == tableName {
-			return
-		}
+func (t *TableLoader) storeTable(tableName string, tbl *loadedTable) {
+	if t.tables == nil {
+		t.tables = make(map[string]*loadedTable)
 	}
-	t.createdTables = append(t.createdTables, tableName)
+	t.tables[tableName] = tbl
 }
 
-func (t *TableLoader) markTableLoaded(tableName string) {
-	if t.loadedTables == nil {
-		t.loadedTables = make(map[string]bool)
-	}
-	t.loadedTables[tableName] = true
-}
-
-// Cleanup cleans up the session-specific schema
+// Cleanup releases all in-memory tables loaded for this run.
 func (t *TableLoader) Cleanup(ctx context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.createdTables) == 0 {
+	if len(t.tables) == 0 {
 		logger.Infof(ctx, "[TableLoader] No tables to clean up for session: %s", t.sessionID)
 		return
 	}
-
-	logger.Infof(ctx, "[TableLoader] Cleaning up %d tables for session: %s", len(t.createdTables), t.sessionID)
-
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-
-	for _, tableName := range t.createdTables {
-		dropSQL := fmt.Sprintf("DROP TABLE IF EXISTS \"%s\"", tableName)
-		if _, err := t.db.ExecContext(cleanupCtx, dropSQL); err != nil {
-			logger.Errorf(ctx, "[TableLoader] Failed to drop table '%s': %v", tableName, err)
-			// Continue to drop other tables even if one fails
-			continue
-		}
-		logger.Infof(ctx, "[TableLoader] Successfully dropped table '%s'", tableName)
-	}
-
-	// Reset both cleanup tracking and successful-load state.
-	t.createdTables = nil
-	t.loadedTables = nil
+	logger.Infof(ctx, "[TableLoader] Cleaning up %d tables for session: %s", len(t.tables), t.sessionID)
+	t.tables = nil
 }
 
 // TableSchema represents the schema information of a table
@@ -182,81 +142,40 @@ type ColumnInfo struct {
 	Nullable string `json:"nullable"`
 }
 
-// loadFromCSV loads data from a CSV file into a DuckDB table and returns the table schema
-// Parameters:
-//   - ctx: context for cancellation and timeout
-//   - filename: path to the CSV file
-//   - tableName: name of the table to create
-//
-// Returns:
-//   - *TableSchema: schema information of the created table
-//   - error: any error that occurred during the operation
+// loadFromCSV loads data from a CSV file into an in-memory table and returns the table schema.
 func (t *TableLoader) loadFromCSV(ctx context.Context, filename string, tableName string) (*TableSchema, error) {
 	logger.Infof(ctx, "[TableLoader] Loading CSV file '%s' into table '%s' for session %s",
 		filename, tableName, t.sessionID)
 
-	if !t.loadedTables[tableName] {
-		csvPath, cleanup, err := prepareCSVForDuckDB(ctx, filename)
+	if t.tables[tableName] == nil {
+		tbl, err := loadCSVTable(ctx, filename)
 		if err != nil {
-			return nil, fmt.Errorf("failed to prepare CSV for DuckDB: %w", err)
-		}
-		defer cleanup()
-		// Keep cleanup tracking even if CREATE fails; only successful creation
-		// makes the table reusable by a later call.
-		t.recordCreatedTable(tableName)
-		// Create table from CSV using DuckDB's read_csv_auto function
-		// with explicit header detection and VARCHAR coercion to align with
-		// Excel loading behavior.
-		// Table will be created in the session schema
-		createTableSQL := fmt.Sprintf(
-			"CREATE TABLE \"%s\" AS SELECT * FROM read_csv_auto('%s', header=true, all_varchar=true)",
-			tableName, sqlSingleQuoteEscape(csvPath),
-		)
-
-		_, err = t.db.ExecContext(ctx, createTableSQL)
-		if err != nil {
-			logger.Errorf(ctx, "[TableLoader] Failed to create table from CSV: %v", err)
+			logger.Errorf(ctx, "[TableLoader] Failed to load table from CSV: %v", err)
 			return nil, fmt.Errorf("failed to create table from CSV: %w", err)
 		}
-		t.markTableLoaded(tableName)
+		t.storeTable(tableName, tbl)
 
-		logger.Infof(ctx, "[TableLoader] Successfully created table '%s' from CSV file in session %s",
-			tableName, t.sessionID)
+		logger.Infof(ctx, "[TableLoader] Successfully loaded table '%s' from CSV file in session %s (%d rows)",
+			tableName, t.sessionID, len(tbl.rows))
 	}
 
-	// Get and return the table schema
 	return t.loadFromTable(ctx, tableName)
 }
 
-// loadFromExcel loads data from an Excel file into a DuckDB table and returns the table schema.
+// loadFromExcel loads data from an Excel file into an in-memory table and returns the table schema.
 //
 // Multi-sheet workbooks are supported: XLSX sheets containing only formatting
-// are skipped; rows from the remaining sheets are unioned (UNION ALL BY NAME) into a
-// single table. A synthetic '__sheet_name' column is added so downstream SQL
-// can filter / aggregate per sheet. If spatial metadata is unavailable, sheet
-// names are read from the workbook itself rather than silently omitting sheets.
+// are skipped; rows from the remaining sheets are unioned by column name into a
+// single table. A synthetic '__sheet_name' column is added so downstream queries
+// can filter / aggregate per sheet.
 //
-// Parameters:
-//   - ctx: context for cancellation and timeout
-//   - filename: path to the Excel file
-//   - tableName: name of the table to create
-//
-// Returns:
-//   - *TableSchema: schema information of the created table
-//   - error: any error that occurred during the operation
-//
-// Note: requires the DuckDB 'excel' extension (for read_xlsx). Sheet discovery
-// uses 'spatial' (st_read_meta) when available, with OOXML metadata as a fallback.
-//
-// Binary BIFF .xls workbooks are converted to a temporary .xlsx before DuckDB
-// is touched. The excel extension only reads the ZIP-based OOXML container, so
-// a real .xls would otherwise surface as "No xl/workbook.xml found in xlsx
-// file". A workbook that cannot be converted returns an actionable error.
+// Sheet discovery and reading run purely in Go against the OOXML ZIP container.
+// Binary BIFF .xls workbooks are converted to a temporary .xlsx before reading.
 func (t *TableLoader) loadFromExcel(ctx context.Context, filename string, tableName string) (*TableSchema, error) {
 	logger.Infof(ctx, "[TableLoader] Loading Excel file '%s' into table '%s' for session %s",
 		filename, tableName, t.sessionID)
 
-	if !t.loadedTables[tableName] {
+	if t.tables[tableName] == nil {
 		if hasLegacyXLSContainer(filename) {
 			prepared, cleanup, err := prepareExcelForDuckDB(filename)
 			if err != nil {
@@ -270,7 +189,6 @@ func (t *TableLoader) loadFromExcel(ctx context.Context, filename string, tableN
 			filename = prepared
 		}
 
-		t.recordCreatedTable(tableName)
 		sheetNames, enumErr := t.listExcelSheets(ctx, filename)
 		if enumErr != nil {
 			return nil, fmt.Errorf("failed to enumerate Excel worksheets: %w", enumErr)
@@ -309,169 +227,34 @@ func (t *TableLoader) loadFromExcel(ctx context.Context, filename string, tableN
 			}
 		}
 
-		createTableSQL := buildExcelCreateTableSQLWithRanges(tableName, filename, sheetNames, sheetRanges)
-
-		if _, err := t.db.ExecContext(ctx, createTableSQL); err != nil {
-			logger.Errorf(ctx, "[TableLoader] Failed to create table from Excel (sheets=%v): %v", sheetNames, err)
+		tbl, err := loadExcelTable(ctx, filename, sheetNames, sheetRanges)
+		if err != nil {
+			logger.Errorf(ctx, "[TableLoader] Failed to load table from Excel (sheets=%v): %v", sheetNames, err)
 			return nil, fmt.Errorf("failed to create table from Excel file (sheets=%v): %w", sheetNames, err)
 		}
-		t.markTableLoaded(tableName)
+		t.storeTable(tableName, tbl)
 
 		logger.Infof(ctx,
-			"[TableLoader] Successfully created table '%s' from Excel file in session %s (sheets=%v)",
-			tableName, t.sessionID, sheetNames,
+			"[TableLoader] Successfully loaded table '%s' from Excel file in session %s (sheets=%v, rows=%d)",
+			tableName, t.sessionID, sheetNames, len(tbl.rows),
 		)
 	}
 
-	// Get and return the table schema
 	return t.loadFromTable(ctx, tableName)
 }
 
-// listExcelSheets preserves workbook order and recovers from unavailable or
-// empty spatial metadata by reading sheet names from the OOXML container.
+// listExcelSheets reads sheet names directly from the OOXML ZIP container in
+// pure Go, preserving workbook order without invoking GDAL or external drivers.
 func (t *TableLoader) listExcelSheets(ctx context.Context, filename string) ([]string, error) {
-	names, metaErr := t.listExcelSheetsFromSpatial(ctx, filename)
-	if metaErr == nil && len(names) > 0 {
-		return names, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if metaErr == nil {
-		metaErr = fmt.Errorf("spatial metadata contains no worksheets")
-	}
-	names, err := listExcelSheetsFromWorkbook(ctx, filename)
-	if err != nil {
-		return nil, fmt.Errorf("spatial metadata: %v; workbook metadata: %w", metaErr, err)
-	}
-	logger.Warnf(ctx,
-		"[TableLoader] Using workbook metadata for '%s' after spatial enumeration failed: %v",
-		filename, metaErr,
-	)
-	return names, nil
+	return listExcelSheetsFromWorkbook(ctx, filename)
 }
 
-// listExcelSheetsFromSpatial queries DuckDB's spatial st_read_meta function.
-//
-// st_read_meta returns a single row whose `layers` column is a LIST of
-// STRUCTs (one per layer / sheet). We UNNEST that list and project the
-// struct's `name` field to get a flat list of sheet names.
-func (t *TableLoader) listExcelSheetsFromSpatial(ctx context.Context, filename string) ([]string, error) {
-	metaSQL := fmt.Sprintf(
-		"SELECT UNNEST(layers).name FROM st_read_meta('%s')",
-		sqlSingleQuoteEscape(filename),
-	)
-
-	rows, err := t.db.QueryContext(ctx, metaSQL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query sheet metadata: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, fmt.Errorf("failed to scan sheet name: %w", err)
-		}
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating sheet metadata rows: %w", err)
-	}
-	return names, nil
-}
-
-// buildExcelCreateTableSQL assembles the CREATE TABLE statement used by
-// loadFromExcel. Exposed at package level (lower-case) to make it trivially
-// testable without a live DuckDB connection.
-func buildExcelCreateTableSQL(tableName, filename string, sheetNames []string) string {
-	return buildExcelCreateTableSQLWithRanges(tableName, filename, sheetNames, nil)
-}
-
-// buildExcelCreateTableSQLWithRanges builds the CREATE TABLE statement for
-// loadFromExcel, applying an explicit per-sheet cell range (e.g. "A2:D") only
-// to sheets where header detection found leading banner/note rows above the
-// real header (#5627). Sheets without a range keep the legacy SQL verbatim.
-func buildExcelCreateTableSQLWithRanges(
-	tableName, filename string, sheetNames []string, sheetRanges map[string]string,
-) string {
-	escFile := sqlSingleQuoteEscape(filename)
-
-	// Without an explicit sheet selection, retain the default read_xlsx SQL form.
-	if len(sheetNames) == 0 {
-		readExpr := buildExcelReadXLSXCall(escFile, "", sheetRanges[""])
-		return fmt.Sprintf("CREATE TABLE \"%s\" AS SELECT * FROM %s", tableName, readExpr)
-	}
-
-	// Single sheet: keep it simple but still tag the source for consistency
-	// with the multi-sheet path.
-	if len(sheetNames) == 1 {
-		sheet := sheetNames[0]
-		escSheet := sqlSingleQuoteEscape(sheet)
-		readExpr := buildExcelReadXLSXCall(escFile, escSheet, sheetRanges[sheet])
-		return fmt.Sprintf(
-			"CREATE TABLE \"%s\" AS SELECT *, '%s' AS %s FROM %s",
-			tableName, escSheet, excelSheetNameColumn, readExpr,
-		)
-	}
-
-	// Multiple sheets: UNION ALL BY NAME tolerates schema differences
-	// between sheets (missing columns become NULL, conflicting types are
-	// widened).
-	parts := make([]string, 0, len(sheetNames))
-	for _, sheet := range sheetNames {
-		escSheet := sqlSingleQuoteEscape(sheet)
-		readExpr := buildExcelReadXLSXCall(escFile, escSheet, sheetRanges[sheet])
-		parts = append(parts, fmt.Sprintf(
-			"SELECT *, '%s' AS %s FROM %s",
-			escSheet, excelSheetNameColumn, readExpr,
-		))
-	}
-	return fmt.Sprintf(
-		"CREATE TABLE \"%s\" AS %s",
-		tableName,
-		strings.Join(parts, "\nUNION ALL BY NAME\n"),
-	)
-}
-
-func buildExcelReadXLSXCall(escFile, escSheet, cellRange string) string {
-	args := make([]string, 0, 6)
-	args = append(args, fmt.Sprintf("'%s'", escFile))
-	if escSheet != "" {
-		args = append(args, fmt.Sprintf("sheet = '%s'", escSheet))
-	}
-	if cellRange != "" {
-		args = append(args, fmt.Sprintf("range = '%s'", sqlSingleQuoteEscape(cellRange)))
-	}
-	args = append(args, "header=true", "all_varchar=true")
-	if cellRange != "" {
-		// DuckDB sets stop_at_empty=false whenever range is explicit, which
-		// would emit trailing NULL rows up to Excel's 1M-row limit for open
-		// ranges like "A2:D".
-		args = append(args, "stop_at_empty=true")
-	}
-	return fmt.Sprintf("read_xlsx(%s)", strings.Join(args, ", "))
-}
-
-// LoadFromKnowledge loads data from a Knowledge entity into a DuckDB table and returns the table schema.
-// It automatically determines the file type and calls the appropriate loading method.
+// LoadFromKnowledge loads data from a Knowledge entity into an in-memory table
+// and returns the table schema.
 //
 // The source file is first materialized to a local temp file via FileService.GetFile
-// so DuckDB's st_read / read_xlsx / read_csv_auto can open it directly. This
-// side-steps provider-specific URL schemes (e.g. the local:// URL returned by
-// the local file service) that DuckDB's extensions cannot resolve on their own.
-//
-// Parameters:
-//   - ctx: context for cancellation and timeout
-//   - knowledge: the Knowledge entity containing file information
-//
-// Returns:
-//   - *TableSchema: schema information of the created table
-//   - error: any error that occurred during the operation
+// so storage-backend-specific URL schemes (local://, oss://, s3://, minio://, cos://, …)
+// are handled uniformly.
 func (t *TableLoader) LoadFromKnowledge(ctx context.Context, knowledge *types.Knowledge) (*TableSchema, error) {
 	if knowledge == nil {
 		return nil, fmt.Errorf("knowledge cannot be nil")
@@ -483,7 +266,7 @@ func (t *TableLoader) LoadFromKnowledge(ctx context.Context, knowledge *types.Kn
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	tableName := t.tableName(knowledge)
-	if t.loadedTables[tableName] {
+	if t.tables[tableName] != nil {
 		return t.loadFromTable(ctx, tableName)
 	}
 
@@ -492,7 +275,7 @@ func (t *TableLoader) LoadFromKnowledge(ctx context.Context, knowledge *types.Kn
 
 	localPath, cleanup, err := t.materializeKnowledgeFile(ctx, knowledge)
 	if err != nil {
-		return nil, fmt.Errorf("failed to materialize knowledge '%s' for DuckDB: %w", knowledge.ID, err)
+		return nil, fmt.Errorf("failed to materialize knowledge '%s': %w", knowledge.ID, err)
 	}
 	defer cleanup()
 
@@ -573,78 +356,18 @@ func (r materializationReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// loadFromTable retrieves the schema information of an existing table
-// Parameters:
-//   - ctx: context for cancellation and timeout
-//   - tableName: name of the table to query
-//
-// Returns:
-//   - *TableSchema: schema information of the table
-//   - error: any error that occurred during the operation
-//
-// Note: This function does NOT create the table, it only retrieves schema information
+// loadFromTable retrieves the schema information of an already-loaded in-memory table.
 func (t *TableLoader) loadFromTable(ctx context.Context, tableName string) (*TableSchema, error) {
 	logger.Infof(ctx, "[TableLoader] Getting schema for table '%s' in session %s", tableName, t.sessionID)
 
-	// Query to get column information using PRAGMA table_info or DESCRIBE
-	schemaSQL := fmt.Sprintf("DESCRIBE \"%s\"", tableName)
-
-	rows, err := t.db.QueryContext(ctx, schemaSQL)
-	if err != nil {
-		logger.Errorf(ctx, "[TableLoader] Failed to get table schema: %v", err)
-		return nil, fmt.Errorf("failed to get table schema: %w", err)
+	tbl := t.tables[tableName]
+	if tbl == nil {
+		return nil, fmt.Errorf("table '%s' is not loaded", tableName)
 	}
-	defer func() { _ = rows.Close() }()
-
-	// Parse column information
-	columns := make([]ColumnInfo, 0)
-	for rows.Next() {
-		var colName, colType, nullable string
-		var extra1, extra2, extra3 interface{} // DuckDB DESCRIBE may return additional columns
-
-		// Try to scan with different column counts
-		err := rows.Scan(&colName, &colType, &nullable, &extra1, &extra2, &extra3)
-		if err != nil {
-			// Try with fewer columns
-			err = rows.Scan(&colName, &colType, &nullable)
-			if err != nil {
-				logger.Errorf(ctx, "[TableLoader] Failed to scan column info: %v", err)
-				return nil, fmt.Errorf("failed to scan column info: %w", err)
-			}
-		}
-
-		columns = append(columns, ColumnInfo{
-			Name:     colName,
-			Type:     colType,
-			Nullable: nullable,
-		})
-	}
-
-	if err := rows.Err(); err != nil {
-		logger.Errorf(ctx, "[TableLoader] Error iterating schema rows: %v", err)
-		return nil, fmt.Errorf("error iterating schema rows: %w", err)
-	}
-
-	// Get row count
-	countSQL := fmt.Sprintf("SELECT COUNT(*) FROM \"%s\"", tableName)
-	var rowCount int64
-	if err := t.db.QueryRowContext(ctx, countSQL).Scan(&rowCount); err != nil {
-		logger.Errorf(ctx, "[TableLoader] Failed to get row count: %v", err)
-		return nil, fmt.Errorf("failed to get row count: %w", err)
-	}
-
-	schema := &TableSchema{
-		TableName: tableName,
-		Columns:   columns,
-		RowCount:  rowCount,
-		Metadata: map[string]interface{}{
-			"column_count": len(columns),
-			"session_id":   t.sessionID,
-		},
-	}
+	schema := tbl.schema(tableName, t.sessionID)
 
 	logger.Infof(ctx, "[TableLoader] Retrieved schema for table '%s' in session %s: %d columns, %d rows",
-		tableName, t.sessionID, len(columns), rowCount)
+		tableName, t.sessionID, len(schema.Columns), schema.RowCount)
 
 	return schema, nil
 }

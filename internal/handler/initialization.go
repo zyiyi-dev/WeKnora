@@ -1960,16 +1960,35 @@ func (h *InitializationHandler) fillSecretsFromStoredModel(
 	if req.Spec == nil && req.Provider == stored.Parameters.Provider {
 		req.Spec = stored.Parameters.Spec
 	}
-	if req.APIKey == "" {
-		req.APIKey = stored.Parameters.APIKey
+	// Only hydrate write-only stored secrets when the test request still targets
+	// the stored model's destination origin/provider. Changing baseUrl or
+	// provider must never carry stored APIKey / AppSecret / secret ExtraConfig
+	// to a different host.
+	reqProvider := strings.TrimSpace(req.Provider)
+	storedProvider := strings.TrimSpace(stored.Parameters.Provider)
+	providerChanged := reqProvider != "" && storedProvider != "" && !strings.EqualFold(reqProvider, storedProvider)
+	if strings.TrimSpace(req.BaseURL) == "" && !providerChanged && strings.TrimSpace(stored.Parameters.BaseURL) != "" {
+		// Omitting baseUrl for the same provider tests the stored model's own
+		// endpoint rather than falling back to a different default origin.
+		req.BaseURL = stored.Parameters.BaseURL
 	}
-	if req.AppSecret == "" {
-		req.AppSecret = stored.Parameters.AppSecret
+	requestTargetsDestination := strings.TrimSpace(req.BaseURL) != "" || reqProvider != ""
+	sameDestination := !providerChanged && (!requestTargetsDestination || utils.SameDestination(
+		stored.Parameters.BaseURL, stored.Parameters.Provider,
+		req.BaseURL, req.Provider,
+	))
+	if sameDestination {
+		if req.APIKey == "" {
+			req.APIKey = stored.Parameters.APIKey
+		}
+		if req.AppSecret == "" {
+			req.AppSecret = stored.Parameters.AppSecret
+		}
 	}
 	// Same contract as PUT /models/{id}: an absent or masked secret extra
 	// falls back to the stored value, a real one the user just typed wins —
-	// and a test against a different vendor gets no stored credential, which
-	// belongs to the integration the row is being moved away from.
+	// and a test against a different vendor or destination origin gets no
+	// stored credential.
 	req.ExtraConfig = dto.PreserveStoredSecretExtras(
 		stored.Parameters.ExtraConfig, req.ExtraConfig,
 		dto.VendorRef{Provider: stored.Parameters.Provider, BaseURL: stored.Parameters.BaseURL},

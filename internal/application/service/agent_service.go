@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -202,7 +201,6 @@ type agentService struct {
 	knowledgeService      interfaces.KnowledgeService
 	fileService           interfaces.FileService
 	chunkService          interfaces.ChunkService
-	duckdb                *sql.DB
 	wikiPageService       interfaces.WikiPageService
 	tenantService         interfaces.TenantService
 	messageService        interfaces.MessageService
@@ -255,7 +253,6 @@ func NewAgentService(
 	eventBus *event.EventBus,
 	db *gorm.DB,
 	webSearchService interfaces.WebSearchService,
-	duckdb *sql.DB,
 	wikiPageService interfaces.WikiPageService,
 	tenantService interfaces.TenantService,
 	messageService interfaces.MessageService,
@@ -294,7 +291,6 @@ func NewAgentService(
 		eventBus:             eventBus,
 		db:                   db,
 		webSearchService:     webSearchService,
-		duckdb:               duckdb,
 		wikiPageService:      wikiPageService,
 		tenantService:        tenantService,
 		messageService:       messageService,
@@ -1496,7 +1492,7 @@ func (s *agentService) registerTools(
 	var tableLoader *tools.TableLoader
 	if slices.Contains(allowedTools, tools.ToolQueryTable) {
 		tableLoader = tools.NewTableLoader(
-			s.knowledgeBaseService, s.tenantService, s.fileService, s.duckdb, sessionID, s.storageResolver,
+			s.knowledgeBaseService, s.tenantService, s.fileService, sessionID, s.storageResolver,
 		)
 	}
 	for _, toolName := range allowedTools {
@@ -1614,7 +1610,9 @@ func (s *agentService) registerTools(
 			}
 			if risk, writes := assistantWriteToolRisk[toolName]; writes {
 				toolToRegister = s.guardWikiWrite(ctx, config, toolToRegister)
-				if config.OperationsAgentID != "" || config.AssistantAccess != types.AssistantAccessAutoWrite {
+				if config.OperationsAgentID != "" ||
+					config.AssistantAccess != types.AssistantAccessAutoWrite ||
+					risk == operations.RiskDestructive {
 					gate, _ := s.toolApprovalGate.(approval.BuiltinApproval)
 					toolToRegister = tools.NewConfirmedTool(toolToRegister, risk,
 						operations.Access{Level: config.AssistantAccess}, gate)

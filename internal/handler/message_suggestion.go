@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -145,6 +146,8 @@ func (h *MessageSuggestionHandler) writeError(c *gin.Context, err error) {
 	// instead of falling through to a misleading 500.
 	case errors.Is(err, apperrors.ErrSessionNotFound):
 		c.Error(apperrors.NewNotFoundError("session not found"))
+	case errors.Is(err, access.ErrForbidden):
+		c.Error(apperrors.NewForbiddenError("shared agent access has been revoked"))
 	case strings.Contains(err.Error(), "completed assistant"):
 		c.Error(apperrors.NewBadRequestError(err.Error()))
 	case strings.Contains(err.Error(), "invalid suggestion event"),

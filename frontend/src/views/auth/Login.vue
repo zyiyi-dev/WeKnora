@@ -640,12 +640,23 @@ const handleOIDCLogin = async () => {
       MessagePlugin.error(response.message || t('auth.oidcLoginFailed'))
       return
     }
+    let parsedAuthURL: URL
+    try {
+      parsedAuthURL = new URL(authorizationURL)
+    } catch {
+      MessagePlugin.error(t('auth.oidcLoginFailed'))
+      return
+    }
+    if (parsedAuthURL.protocol !== 'https:' && parsedAuthURL.protocol !== 'http:') {
+      MessagePlugin.error(t('auth.oidcLoginFailed'))
+      return
+    }
 
     // 跳转 IdP 会丢失 URL 中的 token，暂存到 sessionStorage，回调后由 App.vue 兑换。
     if (inviteToken.value) {
       sessionStorage.setItem('weknora_pending_invite_token', inviteToken.value)
     }
-    window.location.href = authorizationURL
+    window.location.href = parsedAuthURL.toString()
   } catch (error: any) {
     console.error('OIDC 登录跳转失败:', error)
     MessagePlugin.error(error.message || t('auth.oidcLoginFailed'))

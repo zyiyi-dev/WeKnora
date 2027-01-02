@@ -150,6 +150,24 @@ func (inviteRepUsers) GetUserByID(_ context.Context, id string) (*types.User, er
 	return &types.User{ID: id, TenantID: 42}, nil
 }
 
+func (inviteRepUsers) GetCurrentUser(context.Context) (*types.User, error) {
+	return &types.User{ID: "caller-1", TenantID: 7}, nil
+}
+
+type inviteRepMembers struct {
+	interfaces.TenantMemberService
+	roles map[uint64]types.TenantRole
+}
+
+func (m inviteRepMembers) GetMembership(
+	_ context.Context, _ string, tenantID uint64,
+) (*types.TenantMember, error) {
+	if role, ok := m.roles[tenantID]; ok {
+		return &types.TenantMember{TenantID: tenantID, Role: role}, nil
+	}
+	return nil, nil
+}
+
 func inviteRepContext(body string) (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -158,6 +176,7 @@ func inviteRepContext(body string) (*gin.Context, *httptest.ResponseRecorder) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Set(types.TenantIDContextKey.String(), uint64(7))
+	c.Set(types.UserIDContextKey.String(), "caller-1")
 	return c, recorder
 }
 
@@ -169,12 +188,44 @@ func TestInviteMemberAttachesNoRepresentative(t *testing.T) {
 		`{"user_id":"victim","role":"viewer"}`,
 	} {
 		org := &inviteRepOrg{}
-		h := &OrganizationHandler{orgService: org, tenantService: inviteRepTenants{}, userService: inviteRepUsers{}}
+		h := &OrganizationHandler{
+			orgService:    org,
+			tenantService: inviteRepTenants{},
+			userService:   inviteRepUsers{},
+			memberService: inviteRepMembers{roles: map[uint64]types.TenantRole{42: types.TenantRoleAdmin}},
+		}
 		c, _ := inviteRepContext(body)
 		h.InviteMember(c)
 		require.Empty(t, c.Errors, body)
 		require.NotNil(t, org.representative, body)
 		require.Empty(t, *org.representative, body)
+	}
+}
+
+// An org admin cannot forcibly enroll an unrelated workspace without
+// Admin/Owner authority over that workspace.
+func TestInviteMemberRejectsUnconsentedForeignWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		roles map[uint64]types.TenantRole
+	}{
+		{"no membership in target", nil},
+		{"viewer only in target", map[uint64]types.TenantRole{42: types.TenantRoleViewer}},
+		{"contributor only in target", map[uint64]types.TenantRole{42: types.TenantRoleContributor}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			org := &inviteRepOrg{}
+			h := &OrganizationHandler{
+				orgService:    org,
+				tenantService: inviteRepTenants{},
+				userService:   inviteRepUsers{},
+				memberService: inviteRepMembers{roles: tc.roles},
+			}
+			c, _ := inviteRepContext(`{"tenant_id":42,"role":"viewer"}`)
+			h.InviteMember(c)
+			require.NotEmpty(t, c.Errors)
+			require.Nil(t, org.representative, "AddTenantMember must not be called")
+		})
 	}
 }
 

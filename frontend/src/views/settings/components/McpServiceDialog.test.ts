@@ -816,3 +816,18 @@ test('switching a row to a built-in value picks a value and drops required', asy
     assert.deepEqual(plain(row), { header: 'X-Caller-Type', source: 'session_secret', name: '', required: false })
   } finally { f.close() }
 })
+
+test('rejects non-http(s) OAuth authorization URLs before window.open', async () => {
+  const f = await oauthFixture({
+    getMCPOAuthAuthorizeURL: async () => ({
+      authorizationUrl: 'javascript://login?%0aalert(1)//',
+      authorizationAttempt: 'attempt-xss',
+    }),
+  })
+  try {
+    await f.vm.startAuthorize('one')
+    assert.equal(f.popups.length, 0)
+    assert.equal(f.timers.size, 0)
+    assert.equal(f.errors.length, 1)
+  } finally { f.close() }
+})

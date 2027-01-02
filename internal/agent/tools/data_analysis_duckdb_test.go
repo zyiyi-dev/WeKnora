@@ -2,42 +2,16 @@ package tools
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"path/filepath"
 	"testing"
 
-	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/stretchr/testify/require"
 	"github.com/xuri/excelize/v2"
 )
 
-// newTestDuckDB opens an in-memory DuckDB and loads the extensions the
-// Data Analysis tool needs. If the extensions can't be installed (e.g. the
-// test environment has no network), the test is skipped — we can't validate
-// Excel handling without them.
-func newTestDuckDB(t *testing.T) *sql.DB {
-	t.Helper()
-	db, err := sql.Open("duckdb", ":memory:")
-	if err != nil {
-		t.Fatalf("open duckdb: %v", err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-
-	ctx := context.Background()
-	for _, ext := range []string{"spatial", "excel"} {
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("INSTALL %s;", ext)); err != nil {
-			t.Skipf("cannot install duckdb %s extension (network required): %v", ext, err)
-		}
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("LOAD %s;", ext)); err != nil {
-			t.Skipf("cannot load duckdb %s extension: %v", ext, err)
-		}
-	}
-	return db
-}
-
 // writeWorkbook builds a minimal .xlsx with the given sheet -> rows layout.
 // Each inner row is a list of cell values; the first row of each sheet is
-// treated as the header, matching what read_xlsx expects by default.
+// treated as the header.
 func writeWorkbook(t *testing.T, path string, sheets map[string][][]any, sheetOrder []string) {
 	t.Helper()
 	f := excelize.NewFile()
@@ -85,11 +59,9 @@ func writeWorkbook(t *testing.T, path string, sheets map[string][][]any, sheetOr
 
 // TestLoadFromExcel_MultiSheet is the end-to-end guard for issue #1007:
 // given a workbook with 2 sheets of different schemas, every row from every
-// sheet must land in the DuckDB table, and the __sheet_name column must
+// sheet must land in the table, and the __sheet_name column must
 // correctly identify each row's origin.
 func TestLoadFromExcel_MultiSheet(t *testing.T) {
-	db := newTestDuckDB(t)
-
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "multi_sheet.xlsx")
 
@@ -110,84 +82,44 @@ func TestLoadFromExcel_MultiSheet(t *testing.T) {
 		[]string{"Sales", "Inventory"},
 	)
 
-	tool := &TableLoader{
-		db:        db,
-		sessionID: "test-multi-sheet",
-	}
-
+	tool := &TableLoader{sessionID: "test-multi-sheet"}
 	ctx := context.Background()
 	schema, err := tool.loadFromExcel(ctx, path, "t_multi_sheet")
-	if err != nil {
-		t.Fatalf("loadFromExcel: %v", err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 
-	// 2 sheets × (rows - header) = 2 + 3 = 5 rows total.
-	if schema.RowCount != 5 {
-		t.Fatalf("expected 5 rows total across both sheets, got %d", schema.RowCount)
-	}
+	require.EqualValues(t, 5, schema.RowCount)
 
-	// Columns from both sheets plus __sheet_name must all be present.
 	colSet := map[string]bool{}
 	for _, c := range schema.Columns {
 		colSet[c.Name] = true
 	}
 	for _, want := range []string{"id", "amount", "sku", "stock", excelSheetNameColumn} {
-		if !colSet[want] {
-			t.Errorf("expected column %q to be present, got columns=%v", want, schema.Columns)
-		}
+		require.True(t, colSet[want], "expected column %q in %v", want, schema.Columns)
 	}
 
-	// Each sheet must contribute its own rows, identifiable via
-	// __sheet_name.
-	countPerSheet := map[string]int{}
-	rows, err := db.QueryContext(ctx,
-		fmt.Sprintf("SELECT %s, COUNT(*) FROM \"%s\" GROUP BY %s",
-			excelSheetNameColumn, "t_multi_sheet", excelSheetNameColumn),
-	)
-	if err != nil {
-		t.Fatalf("group-by query: %v", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		var cnt int
-		if err := rows.Scan(&name, &cnt); err != nil {
-			t.Fatalf("scan: %v", err)
-		}
-		countPerSheet[name] = cnt
-	}
-	if rows.Err() != nil {
-		t.Fatalf("rows err: %v", rows.Err())
-	}
+	grouped, err := tool.Query(ctx, schema, TableQuery{
+		GroupBy: []TableGroup{{Field: excelSheetNameColumn}},
+		OrderBy: []TableOrder{{Field: excelSheetNameColumn}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []map[string]string{
+		{excelSheetNameColumn: "Inventory", "count": "3"},
+		{excelSheetNameColumn: "Sales", "count": "2"},
+	}, grouped.Data["rows"])
 
-	if countPerSheet["Sales"] != 2 {
-		t.Errorf("Sales rows = %d, want 2 (per-sheet breakdown=%v)", countPerSheet["Sales"], countPerSheet)
-	}
-	if countPerSheet["Inventory"] != 3 {
-		t.Errorf("Inventory rows = %d, want 3 (per-sheet breakdown=%v)", countPerSheet["Inventory"], countPerSheet)
-	}
-
-	// Cross-sheet schema drift: a column that exists only in "Sales"
-	// (amount) must be NULL for rows coming from "Inventory".
-	var nullCount int
-	err = db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT COUNT(*) FROM \"%s\" WHERE %s = 'Inventory' AND amount IS NULL",
-			"t_multi_sheet", excelSheetNameColumn),
-	).Scan(&nullCount)
-	if err != nil {
-		t.Fatalf("null-amount query: %v", err)
-	}
-	if nullCount != 3 {
-		t.Errorf("Inventory rows with NULL amount = %d, want 3", nullCount)
-	}
+	invNull, err := tool.Query(ctx, schema, TableQuery{
+		Where: []TableFilter{
+			{Field: excelSheetNameColumn, Op: "eq", Value: new("Inventory")},
+			{Field: "amount", Op: "is_null"},
+		},
+		Aggregates: []TableAggregate{{Fn: "count"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []map[string]string{{"count": "3"}}, invNull.Data["rows"])
 }
 
-// TestLoadFromExcel_SingleSheet regression-tests the common single-sheet
-// case: no multi-sheet UNION wiring should accidentally break it.
 func TestLoadFromExcel_SingleSheet(t *testing.T) {
-	db := newTestDuckDB(t)
-
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "single.xlsx")
 
@@ -202,44 +134,23 @@ func TestLoadFromExcel_SingleSheet(t *testing.T) {
 		[]string{"Data"},
 	)
 
-	tool := &TableLoader{
-		db:        db,
-		sessionID: "test-single-sheet",
-	}
-
+	tool := &TableLoader{sessionID: "test-single-sheet"}
 	ctx := context.Background()
 	schema, err := tool.loadFromExcel(ctx, path, "t_single")
-	if err != nil {
-		t.Fatalf("loadFromExcel: %v", err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 
-	if schema.RowCount != 2 {
-		t.Fatalf("expected 2 data rows, got %d", schema.RowCount)
-	}
-
-	var sheetVal string
-	if err := db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT DISTINCT %s FROM \"%s\"", excelSheetNameColumn, "t_single"),
-	).Scan(&sheetVal); err != nil {
-		t.Fatalf("sheet-name query: %v", err)
-	}
-	if sheetVal != "Data" {
-		t.Errorf("expected all rows tagged with sheet 'Data', got %q", sheetVal)
-	}
+	require.EqualValues(t, 2, schema.RowCount)
+	res, err := tool.Query(ctx, schema, TableQuery{
+		GroupBy: []TableGroup{{Field: excelSheetNameColumn}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []map[string]string{{excelSheetNameColumn: "Data", "count": "2"}}, res.Data["rows"])
 }
 
-// TestLoadFromExcel_QuotedSheetName makes sure sheet names with single
-// quotes survive the SQL round-trip (guards the quote-escaping path).
 func TestLoadFromExcel_QuotedSheetName(t *testing.T) {
-	db := newTestDuckDB(t)
-
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "quoted.xlsx")
-
-	// Excel disallows some characters in sheet names (e.g. []:*?/) but
-	// single quotes are actually permitted; this is the most likely quote
-	// bomb for SQL-literal construction.
 	sheet := "Q1'24"
 
 	writeWorkbook(t, path,
@@ -252,29 +163,17 @@ func TestLoadFromExcel_QuotedSheetName(t *testing.T) {
 		[]string{sheet},
 	)
 
-	tool := &TableLoader{
-		db:        db,
-		sessionID: "test-quoted",
-	}
-
+	tool := &TableLoader{sessionID: "test-quoted-sheet"}
 	ctx := context.Background()
 	schema, err := tool.loadFromExcel(ctx, path, "t_quoted")
-	if err != nil {
-		t.Fatalf("loadFromExcel: %v", err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { tool.Cleanup(ctx) })
 
-	if schema.RowCount != 1 {
-		t.Fatalf("expected 1 data row, got %d", schema.RowCount)
-	}
-
-	var got string
-	if err := db.QueryRowContext(ctx,
-		fmt.Sprintf("SELECT %s FROM \"%s\" LIMIT 1", excelSheetNameColumn, "t_quoted"),
-	).Scan(&got); err != nil {
-		t.Fatalf("sheet-name query: %v", err)
-	}
-	if got != sheet {
-		t.Errorf("sheet-name roundtrip mismatch: got %q, want %q", got, sheet)
-	}
+	res, err := tool.Query(ctx, schema, TableQuery{
+		Fields: []string{"metric", "value", excelSheetNameColumn},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []map[string]string{
+		{"metric": "revenue", "value": "42", excelSheetNameColumn: sheet},
+	}, res.Data["rows"])
 }

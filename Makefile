@@ -346,12 +346,9 @@ package-lite:
 	./scripts/package-lite.sh
 
 # Package Mac App
-.PHONY: package-mac-app download_spatial clean-db
+.PHONY: package-mac-app clean-db
 package-mac-app:
 	./scripts/package-mac-app.sh
-
-download_spatial:
-	go run cmd/download/duckdb/duckdb.go
 
 clean-db:
 	@echo "Cleaning database..."

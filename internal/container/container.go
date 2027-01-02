@@ -19,7 +19,6 @@ import (
 
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 
-	_ "github.com/duckdb/duckdb-go/v2"
 	esv7 "github.com/elastic/go-elasticsearch/v7"
 	"github.com/elastic/go-elasticsearch/v8"
 	_ "github.com/go-sql-driver/mysql" // 给 Doris (database/sql) 注册 MySQL 协议驱动
@@ -162,10 +161,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Invoke(registerNeo4jCleanup))
 	must(container.Provide(stream.NewStreamManagerWithRedis))
 	must(container.Invoke(registerStreamManagerCleanup))
-	logger.Debugf(ctx, "[Container] Initializing DuckDB...")
-	must(container.Provide(NewDuckDB))
-	must(container.Invoke(registerDuckDBCleanup))
-	logger.Debugf(ctx, "[Container] DuckDB registered")
 
 	// Data repositories layer
 	logger.Debugf(ctx, "[Container] Registering repositories...")
@@ -1954,15 +1949,6 @@ func registerStreamManagerCleanup(streams interfaces.StreamManager, cleaner inte
 	}
 }
 
-func registerDuckDBCleanup(duckDB *sql.DB, cleaner interfaces.ResourceCleaner) {
-	if duckDB == nil || cleaner == nil {
-		return
-	}
-	cleaner.RegisterWithName("DuckDB", func() error {
-		return duckDB.Close()
-	})
-}
-
 func registerTaskEnqueuerCleanup(enqueuer interfaces.TaskEnqueuer, cleaner interfaces.ResourceCleaner) {
 	if enqueuer == nil || cleaner == nil {
 		return
@@ -2093,57 +2079,6 @@ func initNeo4jClient() (neo4j.Driver, error) {
 	}
 
 	return nil, fmt.Errorf("failed to connect to Neo4j after %d attempts: %w", maxRetries, err)
-}
-
-// INSTALL cannot be interrupted by a Go deadline, so only startup's wait is bounded.
-const duckDBExtensionSetupWait = 30 * time.Second
-
-func NewDuckDB() (*sql.DB, error) {
-	return openDuckDB(":memory:", duckDBExtensionSetupWait)
-}
-
-func openDuckDB(dsn string, setupWait time.Duration) (*sql.DB, error) {
-	sqlDB, err := sql.Open("duckdb", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open duckdb: %w", err)
-	}
-
-	// Try to install and load required extensions unless explicitly disabled.
-	//   - spatial: used for st_read_meta() to enumerate layer (sheet) names from .xlsx/.xls
-	//   - excel:   used for read_xlsx() which gives proper type inference per sheet
-	//
-	// INSTALL hits extensions.duckdb.org (public internet). In locked-down
-	// runtimes with no egress, set DUCKDB_SKIP_EXTENSION_LOAD=1 to skip the
-	// attempt; xlsx/xls ingest may fail later without these extensions.
-	if strings.EqualFold(os.Getenv("DUCKDB_SKIP_EXTENSION_LOAD"), "true") ||
-		os.Getenv("DUCKDB_SKIP_EXTENSION_LOAD") == "1" {
-		logger.Infof(context.Background(),
-			"[DuckDB] Skipping spatial/excel extension install/load "+
-				"(DUCKDB_SKIP_EXTENSION_LOAD is set; xlsx ingest may fail without them)")
-	} else {
-		bgCtx := context.Background()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for _, ext := range []string{"excel", "spatial"} {
-				if _, err := sqlDB.ExecContext(bgCtx, fmt.Sprintf("INSTALL %s;", ext)); err != nil {
-					logger.Warnf(bgCtx, "[DuckDB] Failed to install %s extension: %v", ext, err)
-				}
-				if _, err := sqlDB.ExecContext(bgCtx, fmt.Sprintf("LOAD %s;", ext)); err != nil {
-					logger.Warnf(bgCtx, "[DuckDB] Failed to load %s extension: %v", ext, err)
-				}
-			}
-		}()
-		select {
-		case <-done:
-		case <-time.After(setupWait):
-			logger.Warnf(bgCtx,
-				"[DuckDB] spatial/excel setup still running after %s; continuing startup, "+
-					"xlsx/xls analysis may fail until it finishes", setupWait)
-		}
-	}
-
-	return sqlDB, nil
 }
 
 // registerWebSearchProviders registers all web search provider types to the registry.
