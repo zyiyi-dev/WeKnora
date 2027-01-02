@@ -129,7 +129,7 @@ def _numeric_safe_matches(
         left = (
             key[0].isdigit()
             and at > 0
-            and (before.isdigit() or before in ".,:/+−-")
+            and (before.isdigit() or before in ".,:/+−-<>=≤≥≠")
             and "\n" not in page_text[positions[at - 1]:positions[at]]
         )
         right = (

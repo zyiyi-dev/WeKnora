@@ -163,6 +163,34 @@ class PrecisionRegressionTest(unittest.TestCase):
             with self.subTest(source=source, quote=quote):
                 self.assertEqual(locate_lines(source, [quote]), [None])
 
+    def test_comparison_prefixed_quantities_keep_distinct_offsets(self):
+        plain = "25 units per package"
+        for prefix in ("<", ">", "<=", ">=", "=", "≤", "≥", "≠"):
+            for space in ("", " "):
+                prefixed = prefix + space + plain
+                for lines in ([prefixed, plain], [plain, prefixed]):
+                    with self.subTest(prefix=prefix, space=space, lines=lines):
+                        page = "\n".join(lines)
+                        self.assertEqual(locate_lines(page, lines), [0, len(lines[0]) + 1])
+
+    def test_comparison_boundary_respects_line_breaks(self):
+        plain = "25 units per package"
+        for line_break in ("\n", "\r\n"):
+            for prefix in ("<", ">=", "≤"):
+                with self.subTest(line_break=line_break, prefix=prefix):
+                    page = "Comparison marker " + prefix + line_break + plain
+                    self.assertEqual(locate_lines(page, [plain]), [page.index(plain)])
+
+    def test_comparison_prefix_is_not_a_plain_quantity(self):
+        plain = "25 units per package"
+        self.assertEqual(locate_lines("< " + plain, [plain]), [None])
+
+    def test_comparison_boundary_preserves_ambiguous_matches(self):
+        plain = "25 units per package"
+        prefixed = "< " + plain
+        page = "\n".join([prefixed, plain, plain])
+        self.assertEqual(locate_lines(page, [prefixed, plain]), [0, None])
+
     def test_numeric_meaning_is_preserved(self):
         for source, quote in [("limit 15 mm", "limit 1.5 mm"), ("temperature 5 C", "temperature -5 C"), ("rate 5", "rate 5%")]:
             self.assertEqual(locate_lines(source, [quote]), [None])

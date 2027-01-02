@@ -64,6 +64,22 @@ class NativePDFSourceTest(unittest.TestCase):
         self.assertLess(boxed[0]["locator"]["bbox"][1], 0.2)
         self.assertGreater(boxed[1]["locator"]["bbox"][1], 0.45)
 
+    def test_comparison_prefixed_quantities_keep_distinct_regions(self):
+        plain = "25 units per package"
+        for prefix in ("-", "<", ">", "<=", ">="):
+            for space in ("", " "):
+                prefixed = prefix + space + plain
+                for first, second in ((prefixed, plain), (plain, prefixed)):
+                    with self.subTest(prefix=prefix, space=space, first=first):
+                        doc = self.parse([{"lines": [(first, 60, 700), (second, 60, 400)]}])
+                        boxed = [b for b in doc.source_blocks if b["locator"].get("bbox")]
+                        self.assertEqual(
+                            [doc.content[b["start"]:b["end"]].strip() for b in boxed],
+                            [first, second],
+                        )
+                        self.assertLess(boxed[0]["locator"]["bbox"][1], .2)
+                        self.assertGreater(boxed[1]["locator"]["bbox"][1], .45)
+
     def test_cropbox_and_rotation_use_displayed_page_coordinates(self):
         for rotation in (0, 90, 180, 270):
             with self.subTest(rotation=rotation):
